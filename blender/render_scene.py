@@ -1,0 +1,977 @@
+# Terrain Forge -> Blender (Cycles)
+# Wordt op de achtergrond gestart door bridge/server.ps1:
+#   blender -b --factory-startup -P blender/render_scene.py -- <render-map>
+# Leest <render-map>/scene.json, bouwt de scène en rendert naar <render-map>/result.png.
+# Slaat ook <render-map>/scene.blend op, zodat je de scène in Blender kunt openen en verder kunt aanpassen.
+
+import bpy, bmesh, sys, os, json, math, base64, random, urllib.request, traceback
+import numpy as np
+from mathutils import Vector, Quaternion, noise as mnoise
+
+argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
+JOB = os.path.abspath(argv[0]) if argv else os.getcwd()
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CACHE = os.path.join(ROOT, 'cache')
+UA = {'User-Agent': 'TerrainForge/0.5 (Blender renderer)'}
+
+# Poly Haven (CC0) texturen per grondlaag: (asset, tegelgrootte in scene-eenheden, box-projectie)
+LAYERS = {
+    'grass':  ('aerial_grass_rock', 6.0, False),
+    'forest': ('forest_leaves_02', 1.6, False),
+    'sed':    ('aerial_rocks_02', 5.0, False),
+    'rock':   ('rock_face_03', 6.0, True),
+    'sand':   ('coast_sand_01', 2.0, False),
+    'snow':   ('snow_field_aerial', 8.0, False),
+}
+FALLBACK = {'grass': (0.17, 0.25, 0.07, 1), 'forest': (0.11, 0.10, 0.06, 1), 'sed': (0.40, 0.34, 0.25, 1),
+            'rock': (0.40, 0.37, 0.33, 1), 'sand': (0.68, 0.60, 0.44, 1), 'snow': (0.92, 0.94, 0.98, 1)}
+
+
+def progress(stage, pct):
+    with open(os.path.join(JOB, 'progress.json'), 'w', encoding='utf-8') as f:
+        json.dump({'stage': stage, 'pct': pct}, f)
+    print(f'[TF] {pct:3d}% {stage}', flush=True)
+
+
+def f32(b64):
+    return np.frombuffer(base64.b64decode(b64), dtype=np.float32)
+
+
+def B(v):
+    """three.js (Y omhoog) -> Blender (Z omhoog)"""
+    return Vector((v[0], -v[2], v[1]))
+
+
+# ---------------------------------------------------------------- downloads (Poly Haven, met cache)
+def download(url, path):
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=120) as r, open(path + '.part', 'wb') as f:
+        f.write(r.read())
+    os.replace(path + '.part', path)
+    return path
+
+
+def ph_json(asset):
+    p = os.path.join(CACHE, 'ph', asset + '.json')
+    download(f'https://api.polyhaven.com/files/{asset}', p)
+    with open(p, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def ph_tex(asset, res='2k'):
+    out = {}
+    try:
+        j = ph_json(asset)
+    except Exception as e:
+        print('[TF] Poly Haven niet bereikbaar voor', asset, e)
+        return out
+    for key, short in (('Diffuse', 'diff'), ('nor_gl', 'nor'), ('Rough', 'rough')):
+        try:
+            url = j[key][res]['jpg']['url']
+            out[short] = download(url, os.path.join(CACHE, 'textures', os.path.basename(url)))
+        except Exception as e:
+            print('[TF] textuur ontbreekt', asset, key, e, flush=True)
+    return out
+
+
+def ph_model(asset, res='1k'):
+    j = ph_json(asset)
+    g = j['gltf'][res]['gltf']
+    d = os.path.join(CACHE, 'models', asset)
+    main = download(g['url'], os.path.join(d, os.path.basename(g['url'])))
+    for rel, info in (g.get('include') or {}).items():
+        download(info['url'], os.path.join(d, rel))
+    return main
+
+
+# ---------------------------------------------------------------- node-hulpjes
+def N(nt, typ, x=0, y=0, **props):
+    n = nt.nodes.new(typ)
+    n.location = (x, y)
+    for k, v in props.items():
+        setattr(n, k, v)
+    return n
+
+
+def live(socks):
+    return [s for s in socks if getattr(s, 'enabled', True) and not getattr(s, 'is_unavailable', False)]
+
+
+def put(nt, sock, v):
+    if isinstance(v, bpy.types.NodeSocket):
+        nt.links.new(v, sock)
+    else:
+        sock.default_value = v
+
+
+def mix(nt, kind, fac, a, b, blend='MIX', x=0, y=0):
+    n = N(nt, 'ShaderNodeMix', x, y)
+    n.data_type = kind
+    if kind == 'RGBA':
+        n.blend_type = blend
+    ins, outs = live(n.inputs), live(n.outputs)
+    put(nt, ins[0], fac); put(nt, ins[1], a); put(nt, ins[2], b)
+    return outs[0]
+
+
+def math_node(nt, op, a, b=None, x=0, y=0, clamp=False):
+    n = N(nt, 'ShaderNodeMath', x, y)
+    n.operation = op
+    n.use_clamp = clamp
+    put(nt, n.inputs[0], a)
+    if b is not None:
+        put(nt, n.inputs[1], b)
+    return n.outputs[0]
+
+
+def principled_input(bsdf, *names):
+    for nm in names:
+        if nm in bsdf.inputs:
+            return bsdf.inputs[nm]
+    return None
+
+
+# ---------------------------------------------------------------- terrein
+def build_terrain(S):
+    n, size, H = S['n'], S['size'], S['heightScale']
+    h = f32(S['heights']).reshape(n, n)
+    xs = (np.arange(n) / (n - 1) - 0.5) * size
+    verts = np.zeros((n, n, 3), dtype=np.float32)
+    verts[..., 0] = xs[None, :]
+    verts[..., 1] = -xs[:, None]
+    verts[..., 2] = h * H
+    idx = np.arange(n * n).reshape(n, n)
+    a, b, c, d = idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:], idx[1:, :-1]
+    quads = np.stack([a, d, c, b], axis=-1).reshape(-1, 4)
+    me = bpy.data.meshes.new('Terrain')
+    me.from_pydata(verts.reshape(-1, 3).tolist(), [], quads.tolist())
+    me.update()
+    try:
+        me.shade_smooth()
+    except AttributeError:
+        me.polygons.foreach_set('use_smooth', [True] * len(me.polygons))
+    for name, b64 in S['masks'].items():
+        at = me.attributes.new(name, 'FLOAT', 'POINT')
+        at.data.foreach_set('value', f32(b64))
+    ob = bpy.data.objects.new('Terrain', me)
+    bpy.context.scene.collection.objects.link(ob)
+    sub = ob.modifiers.new('Smooth', 'SUBSURF')
+    sub.levels = 0
+    sub.render_levels = 2
+    # extra reliëf: grove brokken op rotsen, fijne oneffenheden overal (weegt via vertex group)
+    m_rock = f32(S['masks']['m_rock'])
+    m_snow = f32(S['masks']['m_snow'])
+    vg_rock = ob.vertex_groups.new(name='rock')
+    vg_all = ob.vertex_groups.new(name='ground')
+    for i in range(n * n):
+        vg_rock.add([i], float(min(1.0, m_rock[i] * 1.2 + 0.05) * (1 - 0.6 * m_snow[i])), 'REPLACE')
+        vg_all.add([i], 1.0 - 0.7 * float(m_rock[i]), 'REPLACE')
+    for name, ttype, scale, depth, strength, group in (
+            ('Crags', 'CLOUDS', 2.2, 5, 1.1 * H / 30, 'rock'),
+            ('Ripples', 'CLOUDS', 0.6, 3, 0.12 * H / 30, 'ground')):
+        tex = bpy.data.textures.new('TF_' + name, ttype)
+        tex.noise_scale = scale
+        tex.noise_depth = depth
+        if hasattr(tex, 'noise_type'):
+            tex.noise_type = 'HARD_NOISE' if name == 'Crags' else 'SOFT_NOISE'
+        dm = ob.modifiers.new(name, 'DISPLACE')
+        dm.texture = tex
+        dm.texture_coords = 'GLOBAL'
+        dm.strength = strength
+        dm.mid_level = 0.5
+        dm.vertex_group = group
+    ob.data.materials.append(terrain_material())
+    return ob
+
+
+def terrain_material():
+    mat = bpy.data.materials.new('TF_Terrain')
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = N(nt, 'ShaderNodeOutputMaterial', 1400, 0)
+    bsdf = N(nt, 'ShaderNodeBsdfPrincipled', 1100, 0)
+    nt.links.new(bsdf.outputs[0], out.inputs['Surface'])
+    tc = N(nt, 'ShaderNodeTexCoord', -2200, 0)
+
+    def layer(key, y):
+        asset, tile, box = LAYERS[key]
+        mp = N(nt, 'ShaderNodeMapping', -2000, y)
+        mp.inputs['Scale'].default_value = (1 / tile, 1 / tile, 1 / tile)
+        nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
+        t = ph_tex(asset)
+
+        def img(path, noncolor, dy):
+            im = N(nt, 'ShaderNodeTexImage', -1750, y + dy)
+            im.image = bpy.data.images.load(path, check_existing=True)
+            if noncolor:
+                im.image.colorspace_settings.name = 'Non-Color'
+            if box:
+                im.projection = 'BOX'
+                im.projection_blend = 0.35
+            nt.links.new(mp.outputs['Vector'], im.inputs['Vector'])
+            return im.outputs['Color']
+        return {
+            'col': img(t['diff'], False, 0) if 'diff' in t else FALLBACK[key],
+            'rough': img(t['rough'], True, -280) if 'rough' in t else 0.9,
+            'nor': img(t['nor'], True, -560) if 'nor' in t else (0.5, 0.5, 1.0, 1.0),
+        }
+
+    def mask(name, x, y, scale=0.35, spread=0.3, lo=0.35, hi=0.65):
+        at = N(nt, 'ShaderNodeAttribute', x, y)
+        at.attribute_name = name
+        nz = N(nt, 'ShaderNodeTexNoise', x, y - 180)
+        nz.inputs['Scale'].default_value = scale
+        nt.links.new(tc.outputs['Object'], nz.inputs['Vector'])
+        v = math_node(nt, 'MULTIPLY_ADD', nz.outputs['Fac'], spread, x + 200, y - 100)
+        nt.nodes[-1].inputs[2].default_value = -spread * 0.5
+        v = math_node(nt, 'ADD', at.outputs['Fac'], v, x + 380, y)
+        mr = N(nt, 'ShaderNodeMapRange', x + 560, y)
+        mr.clamp = True
+        mr.inputs['From Min'].default_value = lo
+        mr.inputs['From Max'].default_value = hi
+        nt.links.new(v, mr.inputs['Value'])
+        return mr.outputs['Result']
+
+    progress('Texturen laden (Poly Haven)', 12)
+    g = layer('grass', 1600)
+    col, rough, nor = g['col'], g['rough'], g['nor']
+    y = 900
+    for key, m in (('forest', 'm_forest'), ('sed', 'm_sed'), ('rock', 'm_rock'), ('sand', 'm_sand'), ('snow', 'm_snow')):
+        L = layer(key, y)
+        f = mask(m, -900, y)
+        col = mix(nt, 'RGBA', f, col, L['col'], x=200, y=y)
+        rough = mix(nt, 'FLOAT', f, rough, L['rough'], x=200, y=y - 200)
+        nor = mix(nt, 'RGBA', f, nor, L['nor'], x=200, y=y - 400)
+        y -= 900
+
+    # alpien: minder verzadigd; holtes donkerder; nat zand glanzend
+    hs = N(nt, 'ShaderNodeHueSaturation', 500, 400)
+    alp = N(nt, 'ShaderNodeAttribute', 100, 600); alp.attribute_name = 'm_alp'
+    nt.links.new(math_node(nt, 'MULTIPLY_ADD', alp.outputs['Fac'], -0.45, 300, 600), hs.inputs['Saturation'])
+    nt.nodes[-1].inputs[2].default_value = 1.0
+    put(nt, hs.inputs['Color'], col)
+    col = hs.outputs['Color']
+    cav = N(nt, 'ShaderNodeAttribute', 500, 700); cav.attribute_name = 'm_cav'
+    col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', cav.outputs['Fac'], 0.55, 650, 700), col, (0.3, 0.3, 0.3, 1), 'MULTIPLY', 800, 500)
+    wet = N(nt, 'ShaderNodeAttribute', 500, -600); wet.attribute_name = 'm_wet'
+    col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', wet.outputs['Fac'], 0.6, 650, -600), col, (0.5, 0.5, 0.5, 1), 'MULTIPLY', 800, 300)
+    rough = mix(nt, 'FLOAT', wet.outputs['Fac'], rough, 0.15, x=800, y=-200)
+    # grootschalige variatie tegen herhaling van texturen
+    nz = N(nt, 'ShaderNodeTexNoise', 500, 900); nz.inputs['Scale'].default_value = 0.08
+    nt.links.new(tc.outputs['Object'], nz.inputs['Vector'])
+    mr = N(nt, 'ShaderNodeMapRange', 700, 900)
+    mr.inputs['To Min'].default_value = 0.8; mr.inputs['To Max'].default_value = 1.2
+    nt.links.new(nz.outputs['Fac'], mr.inputs['Value'])
+    sc = N(nt, 'ShaderNodeVectorMath', 900, 700, operation='SCALE')
+    put(nt, sc.inputs[0], col)
+    nt.links.new(mr.outputs['Result'], sc.inputs['Scale'])
+    nt.links.new(sc.outputs['Vector'], bsdf.inputs['Base Color'])
+    put(nt, bsdf.inputs['Roughness'], rough)
+    nm = N(nt, 'ShaderNodeNormalMap', 900, -400)
+    put(nt, nm.inputs['Color'], nor)
+    nt.links.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
+    spec = principled_input(bsdf, 'Specular IOR Level', 'Specular')
+    if spec:
+        spec.default_value = 0.35
+    return mat
+
+
+# ---------------------------------------------------------------- water, lucht, zon, nevel
+def build_water(S):
+    if not S['water']['enabled']:
+        return
+    lvl = S['water']['level']
+    size = S['size'] * 8
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    ob = bpy.context.active_object
+    ob.name = 'Water'
+    ob.scale = (size, size, lvl + 20)
+    ob.location = (0, 0, (lvl - 20) / 2 + 0)
+    ob.location.z = lvl - (lvl + 20) / 2
+    mat = bpy.data.materials.new('TF_Water')
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes['Principled BSDF']
+    bsdf.inputs['Base Color'].default_value = (0.03, 0.08, 0.09, 1)
+    bsdf.inputs['Roughness'].default_value = 0.03
+    bsdf.inputs['IOR'].default_value = 1.333
+    # Snel (CPU-vriendelijk): spiegelend, donker water. Doorzichtig water alleen bij hoge kwaliteit.
+    if S['render'].get('samples', 128) >= 256:
+        tr = principled_input(bsdf, 'Transmission Weight', 'Transmission')
+        if tr:
+            tr.default_value = 1.0
+    nz = N(nt, 'ShaderNodeTexNoise', -600, -300); nz.inputs['Scale'].default_value = 1.2; nz.inputs['Detail'].default_value = 6
+    bump = N(nt, 'ShaderNodeBump', -300, -300); bump.inputs['Strength'].default_value = 0.12; bump.inputs['Distance'].default_value = 0.05
+    nt.links.new(nz.outputs['Fac'], bump.inputs['Height'])
+    nt.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
+    if S['render'].get('samples', 128) >= 256:
+        vol = N(nt, 'ShaderNodeVolumeAbsorption', -300, -600)
+        vol.inputs['Color'].default_value = (0.25, 0.55, 0.55, 1)
+        vol.inputs['Density'].default_value = 0.6
+        nt.links.new(vol.outputs[0], nt.nodes['Material Output'].inputs['Volume'])
+    ob.data.materials.append(mat)
+
+
+def build_world_and_sun(S):
+    sun_dir = B(S['sun']['dir']).normalized()
+    elev = S['sun']['elev']
+    world = bpy.data.worlds.new('TF_World')
+    bpy.context.scene.world = world
+    world.use_nodes = True
+    nt = world.node_tree
+    bg = nt.nodes['Background']
+    sky = N(nt, 'ShaderNodeTexSky', -400, 0)
+    for t in ('MULTIPLE_SCATTERING', 'NISHITA', 'SINGLE_SCATTERING', 'HOSEK_WILKIE'):
+        try:
+            sky.sky_type = t
+            break
+        except Exception:
+            pass
+    if hasattr(sky, 'sun_disc'):
+        sky.sun_disc = False
+    if hasattr(sky, 'sun_elevation'):
+        sky.sun_elevation = math.radians(max(elev, 0.5))
+    if hasattr(sky, 'sun_rotation'):
+        sky.sun_rotation = math.atan2(sun_dir.x, sun_dir.y) % (2 * math.pi)
+    if hasattr(sky, 'sun_direction'):
+        sky.sun_direction = sun_dir
+    if hasattr(sky, 'air_density'):
+        sky.air_density = 1.0 + S['haze'] * 2
+    for attr in ('aerosol_density', 'dust_density'):
+        if hasattr(sky, attr):
+            setattr(sky, attr, 1.0 + S['haze'] * 4)
+    nt.links.new(sky.outputs['Color'], bg.inputs['Color'])
+    bg.inputs['Strength'].default_value = S.get('skyStrength', 0.35)
+
+    light = bpy.data.lights.new('Sun', 'SUN')
+    low = 1 - min(1, max(0, (elev - 2) / 28))
+    light.color = (1.0, 1 - 0.35 * low, 1 - 0.6 * low)
+    light.energy = S.get('sunStrength', 4.0) * min(1, max(0.05, elev / 8))
+    light.angle = math.radians(0.8)
+    ob = bpy.data.objects.new('Sun', light)
+    ob.rotation_euler = (-sun_dir).to_track_quat('-Z', 'Y').to_euler()
+    bpy.context.scene.collection.objects.link(ob)
+
+
+def build_haze(S):
+    haze = S['haze']
+    if haze < 0.02:
+        return
+    size, H = S['size'], S['heightScale']
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    ob = bpy.context.active_object
+    ob.name = 'Haze'
+    ob.scale = (size * 3, size * 3, H * 4)
+    ob.location = (0, 0, H * 2 - 2)
+    mat = bpy.data.materials.new('TF_Haze')
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.remove(nt.nodes['Principled BSDF'])
+    vol = N(nt, 'ShaderNodeVolumePrincipled', -200, 0)
+    vol.inputs['Color'].default_value = (0.85, 0.9, 1.0, 1)
+    # dichter bij de grond, ijler naar boven
+    geo = N(nt, 'ShaderNodeNewGeometry', -900, 0)
+    sep = N(nt, 'ShaderNodeSeparateXYZ', -700, 0)
+    nt.links.new(geo.outputs['Position'], sep.inputs[0])
+    e = math_node(nt, 'MULTIPLY', sep.outputs['Z'], -1.0 / max(1, H * 0.6), -500, 0)
+    e = math_node(nt, 'EXPONENT', e, None, -350, 0)
+    d = math_node(nt, 'MULTIPLY', e, 0.0002 + haze * 0.0022, -200, -200)
+    nt.links.new(d, vol.inputs['Density'])
+    if 'Anisotropy' in vol.inputs:
+        vol.inputs['Anisotropy'].default_value = 0.4
+    nt.links.new(vol.outputs[0], nt.nodes['Material Output'].inputs['Volume'])
+    ob.data.materials.append(mat)
+    ob.visible_shadow = False
+
+
+# ---------------------------------------------------------------- assets
+def asset_root():
+    if 'TF_Assets' in bpy.data.collections:
+        return bpy.data.collections['TF_Assets']
+    c = bpy.data.collections.new('TF_Assets')
+    bpy.context.scene.collection.children.link(c)
+    bpy.context.view_layer.layer_collection.children['TF_Assets'].exclude = True
+    return c
+
+
+def make_asset(key, objs):
+    c = bpy.data.collections.new('A_' + key)
+    asset_root().children.link(c)
+    for o in objs:
+        for uc in list(o.users_collection):
+            uc.objects.unlink(o)
+        c.objects.link(o)
+    return c
+
+
+def leaf_translucency(mat):
+    """Bladeren: licht schijnt erdoorheen (Translucent) en de alpha-uitsnede blijft behouden."""
+    try:
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+        out = next(n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL')
+        base_link = bsdf.inputs['Base Color'].links[0].from_socket if bsdf.inputs['Base Color'].links else None
+        alpha_link = bsdf.inputs['Alpha'].links[0].from_socket if bsdf.inputs['Alpha'].links else None
+        tl = N(nt, 'ShaderNodeBsdfTranslucent', bsdf.location.x, bsdf.location.y - 500)
+        if base_link:
+            nt.links.new(base_link, tl.inputs['Color'])
+        m1 = N(nt, 'ShaderNodeMixShader', out.location.x - 300, out.location.y)
+        m1.inputs[0].default_value = 0.3
+        nt.links.new(bsdf.outputs[0], m1.inputs[1])
+        nt.links.new(tl.outputs[0], m1.inputs[2])
+        final = m1.outputs[0]
+        if alpha_link:
+            tp = N(nt, 'ShaderNodeBsdfTransparent', out.location.x - 300, out.location.y + 200)
+            m2 = N(nt, 'ShaderNodeMixShader', out.location.x - 150, out.location.y)
+            nt.links.new(alpha_link, m2.inputs[0])
+            nt.links.new(tp.outputs[0], m2.inputs[1])
+            nt.links.new(m1.outputs[0], m2.inputs[2])
+            final = m2.outputs[0]
+        nt.links.new(final, out.inputs['Surface'])
+        bsdf.inputs['Roughness'].default_value = 0.6
+    except Exception as e:
+        print('[TF] bladmateriaal niet aangepast', mat.name, e)
+
+
+def import_tree_assets(S):
+    rel = S.get('assets', {}).get('vegetation')
+    if not rel:
+        return {}
+    path = os.path.join(ROOT, rel)
+    if not os.path.exists(path):
+        print('[TF] vegetatie-assets ontbreken:', path)
+        return {}
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=path)
+    new = [o for o in bpy.data.objects if o not in before]
+    roots = [o for o in new if o.parent is None]
+    assets = {}
+    for r in roots:
+        key = r.name.split('.')[0]
+        objs = [r] + list(r.children_recursive)
+        assets[key] = make_asset(key, objs)
+        for o in objs:
+            for slot in getattr(o, 'material_slots', []):
+                if slot.material and 'leaf' in slot.material.name.lower():
+                    leaf_translucency(slot.material)
+    return assets
+
+
+def import_ferns():
+    try:
+        path = ph_model('fern_02')
+        alpha = download('https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/fern_02/fern_02_alpha_1k.jpg',
+                         os.path.join(CACHE, 'models', 'fern_02', 'fern_02_alpha_1k.jpg'))
+    except Exception as e:
+        print('[TF] varens niet beschikbaar:', e)
+        return {}
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=path)
+    new = [o for o in bpy.data.objects if o not in before]
+    meshes = sorted([o for o in new if o.type == 'MESH'], key=lambda o: o.name)
+    assets = {}
+    for i, o in enumerate(meshes):
+        o.data = o.data.copy()
+        o.data.transform(o.matrix_world)
+        o.parent = None
+        o.matrix_world.identity()
+        vs = np.array([v.co[:] for v in o.data.vertices])
+        mn, mx = vs.min(0), vs.max(0)
+        h = max(1e-3, mx[2] - mn[2])
+        cx, cy = (mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2
+        from mathutils import Matrix
+        o.data.transform(Matrix.Scale(1 / h, 4) @ Matrix.Translation((-cx, -cy, -mn[2])))
+        for slot in o.material_slots:
+            m = slot.material
+            if not m or getattr(m, '_tf_done', False):
+                continue
+            nt = m.node_tree
+            bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+            if not bsdf.inputs['Alpha'].links:
+                im = N(nt, 'ShaderNodeTexImage', bsdf.location.x - 400, bsdf.location.y - 600)
+                im.image = bpy.data.images.load(alpha, check_existing=True)
+                im.image.colorspace_settings.name = 'Non-Color'
+                nt.links.new(im.outputs['Color'], bsdf.inputs['Alpha'])
+            leaf_translucency(m)
+        assets[f'fern_{i}'] = make_asset(f'fern_{i}', [o])
+    for o in new:
+        if o.type != 'MESH' and o.name in bpy.data.objects:
+            bpy.data.objects.remove(o)
+    return assets
+
+
+def simple_mat(name, color, rough=0.6):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    b = m.node_tree.nodes['Principled BSDF']
+    b.inputs['Base Color'].default_value = color
+    b.inputs['Roughness'].default_value = rough
+    return m
+
+
+def build_flowers():
+    """6 bloemsoorten (zelfde volgorde als in de browser), hoogte 1, steel op de oorsprong."""
+    colors = [(0.95, 0.95, 0.92), (0.95, 0.8, 0.15), (0.55, 0.35, 0.85), (0.85, 0.2, 0.18), (0.95, 0.6, 0.75), (0.3, 0.45, 0.95)]
+    stem_m = simple_mat('TF_FlowerStem', (0.12, 0.3, 0.06, 1))
+    heart_m = simple_mat('TF_FlowerHeart', (0.9, 0.7, 0.15, 1))
+    assets = {}
+    for ci, c in enumerate(colors):
+        petal_m = simple_mat(f'TF_Petal_{ci}', (*c, 1), 0.45)
+        petal_m.node_tree.nodes['Principled BSDF'].inputs['Subsurface Weight' if 'Subsurface Weight' in petal_m.node_tree.nodes['Principled BSDF'].inputs else 'Subsurface'].default_value = 0.2
+        bm = bmesh.new()
+        r = bmesh.ops.create_cone(bm, cap_ends=False, segments=5, radius1=0.012, radius2=0.008, depth=1.0)
+        bmesh.ops.translate(bm, verts=r['verts'], vec=(0, 0, 0.5))
+        for f in bm.faces:
+            f.material_index = 0
+        for i in range(6):
+            a = i / 6 * math.tau
+            res = bmesh.ops.create_circle(bm, cap_ends=True, segments=6, radius=0.06)
+            vs = res['verts']
+            bmesh.ops.scale(bm, verts=vs, vec=(0.55, 1, 1))
+            bmesh.ops.translate(bm, verts=vs, vec=(0, 0.065, 0))
+            bmesh.ops.rotate(bm, verts=vs, cent=(0, 0, 0), matrix=__import__('mathutils').Matrix.Rotation(0.35, 3, 'X'))
+            bmesh.ops.rotate(bm, verts=vs, cent=(0, 0, 0), matrix=__import__('mathutils').Matrix.Rotation(a, 3, 'Z'))
+            bmesh.ops.translate(bm, verts=vs, vec=(0, 0, 1.0))
+            for f in {f for v in vs for f in v.link_faces}:
+                f.material_index = 1
+        res = bmesh.ops.create_uvsphere(bm, u_segments=8, v_segments=5, radius=0.03)
+        bmesh.ops.translate(bm, verts=res['verts'], vec=(0, 0, 1.01))
+        for f in {f for v in res['verts'] for f in v.link_faces}:
+            f.material_index = 2
+        me = bpy.data.meshes.new(f'Flower_{ci}')
+        bm.to_mesh(me); bm.free()
+        for m in (stem_m, petal_m, heart_m):
+            me.materials.append(m)
+        ob = bpy.data.objects.new(f'Flower_{ci}', me)
+        bpy.context.scene.collection.objects.link(ob)
+        assets[f'flower_{ci}'] = make_asset(f'flower_{ci}', [ob])
+    return assets
+
+
+def build_boulder():
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1.0)
+    for v in bm.verts:
+        p = v.co
+        d = 1 + 0.28 * mnoise.noise(p * 1.4) + 0.12 * mnoise.noise(p * 4 + Vector((3, 1, 7)))
+        v.co = p * d
+        if v.co.z < -0.2:
+            v.co.z = -0.2 + (v.co.z + 0.2) * 0.3
+    me = bpy.data.meshes.new('Boulder')
+    bm.to_mesh(me); bm.free()
+    me.shade_smooth() if hasattr(me, 'shade_smooth') else None
+    mat = bpy.data.materials.new('TF_Boulder')
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes['Principled BSDF']
+    t = ph_tex('rock_boulder_dry', '1k')
+    tc = N(nt, 'ShaderNodeTexCoord', -1200, 0)
+    mp = N(nt, 'ShaderNodeMapping', -1000, 0)
+    mp.inputs['Scale'].default_value = (0.7, 0.7, 0.7)
+    nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
+    for key, sock, nc, y in (('diff', 'Base Color', False, 200), ('rough', 'Roughness', True, -100)):
+        if key in t:
+            im = N(nt, 'ShaderNodeTexImage', -700, y)
+            im.image = bpy.data.images.load(t[key], check_existing=True)
+            if nc:
+                im.image.colorspace_settings.name = 'Non-Color'
+            im.projection = 'BOX'; im.projection_blend = 0.3
+            nt.links.new(mp.outputs['Vector'], im.inputs['Vector'])
+            if key == 'diff':   # iets donkerder en met mos aan de bovenkant
+                darker = mix(nt, 'RGBA', 1.0, im.outputs['Color'], (0.6, 0.6, 0.58, 1), 'MULTIPLY', -400, 200)
+                gz = N(nt, 'ShaderNodeNewGeometry', -700, 500)
+                sep = N(nt, 'ShaderNodeSeparateXYZ', -550, 500)
+                nt.links.new(gz.outputs['Normal'], sep.inputs[0])
+                moss = N(nt, 'ShaderNodeMapRange', -400, 500)
+                moss.inputs['From Min'].default_value = 0.6; moss.inputs['From Max'].default_value = 0.95
+                moss.inputs['To Max'].default_value = 0.55
+                nt.links.new(sep.outputs['Z'], moss.inputs['Value'])
+                nt.links.new(mix(nt, 'RGBA', moss.outputs['Result'], darker, (0.12, 0.16, 0.05, 1), x=-200, y=300), bsdf.inputs[sock])
+            else:
+                nt.links.new(im.outputs['Color'], bsdf.inputs[sock])
+    if 'nor' in t:
+        im = N(nt, 'ShaderNodeTexImage', -700, -400)
+        im.image = bpy.data.images.load(t['nor'], check_existing=True)
+        im.image.colorspace_settings.name = 'Non-Color'
+        im.projection = 'BOX'; im.projection_blend = 0.3
+        nt.links.new(mp.outputs['Vector'], im.inputs['Vector'])
+        nm = N(nt, 'ShaderNodeNormalMap', -300, -400)
+        nt.links.new(im.outputs['Color'], nm.inputs['Color'])
+        nt.links.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
+    if 'diff' not in t:
+        bsdf.inputs['Base Color'].default_value = (0.45, 0.42, 0.38, 1)
+    me.materials.append(mat)
+    ob = bpy.data.objects.new('Boulder', me)
+    bpy.context.scene.collection.objects.link(ob)
+    return {'boulder': make_asset('boulder', [ob])}
+
+
+def build_grass_clump(tree_size):
+    """Plukje van 12 sprieten, hoogte ~1; attribuut 'h' = hoogte langs de spriet voor de kleurverloop."""
+    rnd = random.Random(77)
+    verts, faces, hs = [], [], []
+    for _ in range(12):
+        r = math.sqrt(rnd.random()) * 0.9
+        a = rnd.random() * math.tau
+        bx, by = math.cos(a) * r, math.sin(a) * r
+        yaw = rnd.random() * math.tau
+        cx, sy = math.cos(yaw), math.sin(yaw)
+        w = 0.04 + rnd.random() * 0.03
+        hh = 0.6 + rnd.random() * 0.45
+        lean = 0.15 + rnd.random() * 0.35
+        la = rnd.random() * math.tau
+        lx, ly = math.cos(la) * lean, math.sin(la) * lean
+        base = len(verts)
+        for t, wf in ((0, 1), (0.35, 0.85), (0.7, 0.55)):
+            z, off = t * hh, t * t
+            px, py = bx + lx * off, by + ly * off
+            verts += [(px - cx * w * wf, py - sy * w * wf, z), (px + cx * w * wf, py + sy * w * wf, z)]
+            hs += [t, t]
+        verts.append((bx + lx, by + ly, hh)); hs.append(1.0)
+        for s in range(2):
+            i = base + s * 2
+            faces.append((i, i + 1, i + 3, i + 2))
+        faces.append((base + 4, base + 5, base + 6))
+    me = bpy.data.meshes.new('GrassClump')
+    me.from_pydata(verts, [], faces)
+    at = me.attributes.new('h', 'FLOAT', 'POINT')
+    at.data.foreach_set('value', hs)
+    mat = bpy.data.materials.new('TF_Grass')
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes['Principled BSDF']
+    out = nt.nodes['Material Output']
+    oi = N(nt, 'ShaderNodeObjectInfo', -900, 200)
+    ramp = N(nt, 'ShaderNodeValToRGB', -700, 200)
+    ramp.color_ramp.elements[0].color = (0.10, 0.20, 0.04, 1)
+    ramp.color_ramp.elements[1].color = (0.32, 0.36, 0.10, 1)
+    nt.links.new(oi.outputs['Random'], ramp.inputs['Fac'])
+    hA = N(nt, 'ShaderNodeAttribute', -700, -100); hA.attribute_name = 'h'
+    shade = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY_ADD', hA.outputs['Fac'], 0.75, -500, -100), (0.05, 0.08, 0.02, 1), ramp.outputs['Color'], x=-300, y=100)
+    nt.nodes[-2].inputs[2].default_value = 0.25
+    nt.links.new(shade, bsdf.inputs['Base Color'])
+    bsdf.inputs['Roughness'].default_value = 0.55
+    tl = N(nt, 'ShaderNodeBsdfTranslucent', 0, -300)
+    nt.links.new(shade, tl.inputs['Color'])
+    ms = N(nt, 'ShaderNodeMixShader', 300, 0)
+    ms.inputs[0].default_value = 0.35
+    nt.links.new(bsdf.outputs[0], ms.inputs[1]); nt.links.new(tl.outputs[0], ms.inputs[2])
+    nt.links.new(ms.outputs[0], out.inputs['Surface'])
+    me.materials.append(mat)
+    ob = bpy.data.objects.new('GrassClump', me)
+    bpy.context.scene.collection.objects.link(ob)
+    make_asset('grass', [ob])
+    return ob
+
+
+# ---------------------------------------------------------------- Geometry Nodes
+def gn_new(name):
+    ng = bpy.data.node_groups.new(name, 'GeometryNodeTree')
+    ng.interface.new_socket(name='Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket(name='Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    return ng
+
+
+def named(ng, name, dtype, x=0, y=0):
+    n = N(ng, 'GeometryNodeInputNamedAttribute', x, y)
+    n.data_type = dtype
+    n.inputs['Name'].default_value = name
+    return n.outputs['Attribute']
+
+
+def to_rotation(ng, vec_socket, target):
+    try:
+        e2r = N(ng, 'FunctionNodeEulerToRotation', -200, -300)
+        ng.links.new(vec_socket, e2r.inputs[0])
+        ng.links.new(e2r.outputs[0], target)
+    except Exception:
+        ng.links.new(vec_socket, target)
+
+
+def instance_group(key, coll):
+    """Eigen node-groep per soort, met de collectie er direct in (werkt in Blender 4.x en 5.x)."""
+    ng = gn_new('TF_Instance_' + key)
+    gi = N(ng, 'NodeGroupInput', -800, 0)
+    go = N(ng, 'NodeGroupOutput', 400, 0)
+    ci = N(ng, 'GeometryNodeCollectionInfo', -500, -150)
+    ci.transform_space = 'ORIGINAL'
+    ci.inputs['Reset Children'].default_value = True
+    ci.inputs['Collection'].default_value = coll
+    iop = N(ng, 'GeometryNodeInstanceOnPoints', 100, 0)
+    ng.links.new(gi.outputs['Geometry'], iop.inputs['Points'])
+    ng.links.new(ci.outputs['Instances'], iop.inputs['Instance'])
+    to_rotation(ng, named(ng, 'rot', 'FLOAT_VECTOR', -500, -350), iop.inputs['Rotation'])
+    ng.links.new(named(ng, 'scl', 'FLOAT_VECTOR', -500, -500), iop.inputs['Scale'])
+    ng.links.new(iop.outputs['Instances'], go.inputs['Geometry'])
+    return ng
+
+
+def view_frustum(cam, S):
+    """Camera-gegevens voor het wegfilteren van alles buiten beeld (met marge voor schaduwen)."""
+    bpy.context.view_layer.update()
+    r = S['render']
+    ty = math.tan(cam.data.angle_y / 2)
+    tx = ty * r['width'] / r['height']
+    return {'inv': np.array(cam.matrix_world.inverted(), dtype=np.float64),
+            'tx': tx * 1.15, 'ty': ty * 1.15,
+            'loc': np.array(cam.matrix_world.translation),
+            'fwd': np.array(cam.matrix_world.to_3x3() @ Vector((0, 0, -1))),
+            'half': math.atan(math.hypot(tx, ty))}
+
+
+def in_frustum(a, F):
+    """Bol-om-frustum test per instantie; hoogte van boom/plant telt mee via de schaal."""
+    h = a[:, 9].astype(np.float64)
+    p = a[:, 0:3].astype(np.float64).copy()
+    p[:, 2] += h * 0.5
+    c = p @ F['inv'][:3, :3].T + F['inv'][:3, 3]
+    depth = -c[:, 2]
+    rad = h * 0.6 + 0.5
+    kx = math.sqrt(1 + F['tx'] ** 2)
+    ky = math.sqrt(1 + F['ty'] ** 2)
+    ok = depth > -rad
+    ok &= np.abs(c[:, 0]) - F['tx'] * depth <= rad * kx
+    ok &= np.abs(c[:, 1]) - F['ty'] * depth <= rad * ky
+    ok |= np.linalg.norm(p - F['loc'], axis=1) < 6.0  # vlak bij de camera: altijd houden (schaduw)
+    return ok
+
+
+def scatter_points(key, arr, coll, F=None):
+    a = arr.reshape(-1, 10)
+    if F is not None and len(a):
+        before = len(a)
+        a = a[in_frustum(a, F)]
+        print(f'[TF] {key}: {len(a)}/{before} in beeld', flush=True)
+    n = len(a)
+    if n == 0:
+        return
+    me = bpy.data.meshes.new('pts_' + key)
+    me.vertices.add(n)
+    me.vertices.foreach_set('co', a[:, 0:3].ravel())
+    eul = np.array([Quaternion((r[3], r[4], r[5], r[6])).to_euler('XYZ')[:] for r in a], dtype=np.float32)
+    me.attributes.new('rot', 'FLOAT_VECTOR', 'POINT').data.foreach_set('vector', eul.ravel())
+    me.attributes.new('scl', 'FLOAT_VECTOR', 'POINT').data.foreach_set('vector', a[:, 7:10].ravel())
+    ob = bpy.data.objects.new('Scatter_' + key, me)
+    bpy.context.scene.collection.objects.link(ob)
+    mod = ob.modifiers.new('TF_Instances', 'NODES')
+    mod.node_group = instance_group(key, coll)
+
+
+def grass_scatter(terrain, clump, cam, S):
+    g = S.get('grass', {})
+    density = g.get('density', 250.0)
+    radius = g.get('radius', 35.0)
+    scale = g.get('scale', 0.12)
+    ng = gn_new('TF_Grass')
+    go = N(ng, 'NodeGroupOutput', 1200, 0)
+    ti = N(ng, 'GeometryNodeObjectInfo', -900, 200); ti.transform_space = 'RELATIVE'
+    ti.inputs['Object'].default_value = terrain
+    ci = N(ng, 'GeometryNodeObjectInfo', -900, -200); ci.transform_space = 'RELATIVE'
+    ci.inputs['Object'].default_value = cam
+    pos = N(ng, 'GeometryNodeInputPosition', -900, -400)
+    dist = N(ng, 'ShaderNodeVectorMath', -650, -300, operation='DISTANCE')
+    ng.links.new(pos.outputs[0], dist.inputs[0]); ng.links.new(ci.outputs['Location'], dist.inputs[1])
+    near = N(ng, 'ShaderNodeMath', -500, -150, operation='LESS_THAN')
+    ng.links.new(dist.outputs['Value'], near.inputs[0]); near.inputs[1].default_value = radius
+    # alleen gras binnen de kijkkegel van de camera (+10° marge), of vlak bij de camera
+    F = view_frustum(cam, S)
+    sub = N(ng, 'ShaderNodeVectorMath', -650, -600, operation='SUBTRACT')
+    ng.links.new(pos.outputs[0], sub.inputs[0]); ng.links.new(ci.outputs['Location'], sub.inputs[1])
+    nrm = N(ng, 'ShaderNodeVectorMath', -500, -600, operation='NORMALIZE')
+    ng.links.new(sub.outputs[0], nrm.inputs[0])
+    dot = N(ng, 'ShaderNodeVectorMath', -350, -600, operation='DOT_PRODUCT')
+    ng.links.new(nrm.outputs[0], dot.inputs[0]); dot.inputs[1].default_value = tuple(F['fwd'])
+    cone = N(ng, 'ShaderNodeMath', -200, -600, operation='GREATER_THAN')
+    ng.links.new(dot.outputs['Value'], cone.inputs[0])
+    cone.inputs[1].default_value = math.cos(min(F['half'] + math.radians(10), math.radians(89)))
+    close = N(ng, 'ShaderNodeMath', -200, -750, operation='LESS_THAN')
+    ng.links.new(dist.outputs['Value'], close.inputs[0]); close.inputs[1].default_value = 2.0
+    vis = N(ng, 'ShaderNodeMath', -50, -650, operation='MAXIMUM')
+    ng.links.new(cone.outputs[0], vis.inputs[0]); ng.links.new(close.outputs[0], vis.inputs[1])
+    sel = N(ng, 'ShaderNodeMath', -400, -200, operation='MULTIPLY')
+    ng.links.new(near.outputs[0], sel.inputs[0]); ng.links.new(vis.outputs[0], sel.inputs[1])
+    fall = N(ng, 'ShaderNodeMapRange', -400, -450); fall.clamp = True
+    ng.links.new(dist.outputs['Value'], fall.inputs['Value'])
+    fall.inputs['From Min'].default_value = radius * 0.3; fall.inputs['From Max'].default_value = radius
+    fall.inputs['To Min'].default_value = 1.0; fall.inputs['To Max'].default_value = 0.15
+    d1 = N(ng, 'ShaderNodeMath', -200, -100, operation='MULTIPLY')
+    ng.links.new(named(ng, 'grass_d', 'FLOAT', -400, 0), d1.inputs[0]); d1.inputs[1].default_value = density
+    d2 = N(ng, 'ShaderNodeMath', 0, -100, operation='MULTIPLY')
+    ng.links.new(d1.outputs[0], d2.inputs[0]); ng.links.new(fall.outputs['Result'], d2.inputs[1])
+    dp = N(ng, 'GeometryNodeDistributePointsOnFaces', 250, 100)
+    dp.distribute_method = 'RANDOM'
+    ng.links.new(ti.outputs['Geometry'], dp.inputs['Mesh'])
+    ng.links.new(sel.outputs[0], dp.inputs['Selection'])
+    ng.links.new(d2.outputs[0], dp.inputs['Density'])
+    co = N(ng, 'GeometryNodeObjectInfo', 250, 400); co.transform_space = 'ORIGINAL'
+    co.inputs['Object'].default_value = clump
+    rz = N(ng, 'FunctionNodeRandomValue', 250, -250); rz.data_type = 'FLOAT'
+    live(rz.inputs)[1].default_value = math.tau
+    comb = N(ng, 'ShaderNodeCombineXYZ', 450, -250)
+    ng.links.new(live(rz.outputs)[0], comb.inputs['Z'])
+    rs = N(ng, 'FunctionNodeRandomValue', 250, -450); rs.data_type = 'FLOAT'
+    live(rs.inputs)[0].default_value = scale * 0.6; live(rs.inputs)[1].default_value = scale * 1.4
+    live(rs.inputs)[-1].default_value = 7  # seed
+    iop = N(ng, 'GeometryNodeInstanceOnPoints', 800, 100)
+    ng.links.new(dp.outputs['Points'], iop.inputs['Points'])
+    ng.links.new(co.outputs['Geometry'], iop.inputs['Instance'])
+    to_rotation(ng, comb.outputs[0], iop.inputs['Rotation'])
+    ng.links.new(live(rs.outputs)[0], iop.inputs['Scale'])
+    ng.links.new(iop.outputs['Instances'], go.inputs['Geometry'])
+    me = bpy.data.meshes.new('GrassScatter')
+    ob = bpy.data.objects.new('GrassScatter', me)
+    bpy.context.scene.collection.objects.link(ob)
+    ob.modifiers.new('TF_Grass', 'NODES').node_group = ng
+
+
+# ---------------------------------------------------------------- camera en render
+def build_camera(S):
+    c = S['camera']
+    cd = bpy.data.cameras.new('Camera')
+    cd.sensor_fit = 'VERTICAL'
+    cd.angle_y = math.radians(c['fov'])
+    cd.clip_start = 0.02
+    cd.clip_end = 5000
+    ob = bpy.data.objects.new('Camera', cd)
+    loc = B(c['pos'])
+    ob.location = loc
+    ob.rotation_euler = (B(c['target']) - loc).to_track_quat('-Z', 'Y').to_euler()
+    bpy.context.scene.collection.objects.link(ob)
+    bpy.context.scene.camera = ob
+    return ob
+
+
+def setup_render(S):
+    sc = bpy.context.scene
+    r = S['render']
+    sc.render.engine = 'CYCLES'
+    device = 'CPU'
+    try:
+        prefs = bpy.context.preferences.addons['cycles'].preferences
+        for t in ('OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL'):
+            try:
+                prefs.compute_device_type = t
+            except Exception:
+                continue
+            prefs.get_devices()
+            gpus = [d for d in prefs.devices if d.type != 'CPU']
+            if gpus:
+                for d in prefs.devices:
+                    d.use = d.type != 'CPU' or False
+                sc.cycles.device = 'GPU'
+                device = t
+                break
+    except Exception as e:
+        print('[TF] GPU-instelling mislukt:', e)
+    print('[TF] render-apparaat:', device, flush=True)
+    sc.cycles.samples = int(r.get('samples', 128))
+    sc.cycles.use_adaptive_sampling = True
+    sc.cycles.use_denoising = True
+    sc.cycles.transparent_max_bounces = 64
+    if hasattr(sc.cycles, 'volume_step_rate'):
+        sc.cycles.volume_step_rate = 8.0
+    if hasattr(sc.cycles, 'volume_max_steps'):
+        sc.cycles.volume_max_steps = 64
+    sc.cycles.volume_bounces = 0
+    # Cycles camera culling: instanties buiten beeld (plus kleine marge) niet in de BVH
+    try:
+        sc.render.use_simplify = True
+        sc.cycles.use_camera_cull = True
+        sc.cycles.camera_cull_margin = 0.1
+        for ob in sc.objects:
+            if ob.name.startswith(('Scatter_', 'GrassScatter')):
+                ob.cycles.use_camera_cull = True
+        print('[TF] camera culling aan', flush=True)
+    except Exception as e:
+        print('[TF] camera culling niet beschikbaar:', e, flush=True)
+    sc.render.resolution_x = int(r['width'])
+    sc.render.resolution_y = int(r['height'])
+    sc.render.resolution_percentage = 100
+    for vt in ('AgX', 'Filmic'):
+        try:
+            sc.view_settings.view_transform = vt
+            break
+        except Exception:
+            pass
+    for look in ('AgX - Medium High Contrast', 'Medium High Contrast', 'AgX - Base Contrast'):
+        try:
+            sc.view_settings.look = look
+            break
+        except Exception:
+            pass
+    sc.view_settings.exposure = S.get('exposure', 0.0)
+    sc.render.image_settings.file_format = 'PNG'
+    sc.render.filepath = os.path.join(JOB, 'result.png')
+    return device
+
+
+def main():
+    with open(os.path.join(JOB, 'scene.json'), encoding='utf-8') as f:
+        S = json.load(f)
+    progress('Scène opbouwen', 2)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    try:
+        import addon_utils
+        addon_utils.enable('io_scene_gltf2', default_set=True)
+    except Exception:
+        pass
+    os.makedirs(CACHE, exist_ok=True)
+
+    progress('Terrein bouwen', 5)
+    terrain = build_terrain(S)
+    progress('Water, lucht en zon', 30)
+    build_water(S)
+    build_world_and_sun(S)
+    build_haze(S)
+    cam = build_camera(S)
+
+    progress('Bomen en planten importeren', 40)
+    assets = {}
+    assets.update(import_tree_assets(S))
+    assets.update(import_ferns())
+    assets.update(build_flowers())
+    assets.update(build_boulder())
+    clump = build_grass_clump(S.get('treeSize', 1.0))
+
+    progress('Vegetatie verspreiden', 60)
+    missing = []
+    F = view_frustum(cam, S)
+    for key, b64 in S.get('instances', {}).items():
+        if key in assets:
+            scatter_points(key, f32(b64), assets[key], F)
+        else:
+            missing.append(key)
+    if missing:
+        print('[TF] geen asset voor:', missing)
+    grass_scatter(terrain, clump, cam, S)
+
+    device = setup_render(S)
+    if S['render'].get('saveBlend', True):
+        progress('Blend-bestand opslaan', 68)
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(JOB, 'scene.blend'))
+    progress(f'Renderen met Cycles ({device})', 70)
+    import re
+    last = {'s': -1}
+
+    def on_stats(stats):  # Blender 5.x schrijft samples niet meer naar de log; zelf doorgeven
+        m = re.search(r'Sample (\d+)/(\d+)', stats or '')
+        if m and int(m.group(1)) != last['s']:
+            last['s'] = int(m.group(1))
+            print(f'[TF] Sample {m.group(1)}/{m.group(2)}', flush=True)
+    bpy.app.handlers.render_stats.append(on_stats)
+    bpy.ops.render.render(write_still=True)
+    progress('Klaar', 100)
+
+
+try:
+    main()
+except Exception:
+    tb = traceback.format_exc()
+    print(tb, flush=True)
+    with open(os.path.join(JOB, 'error.txt'), 'w', encoding='utf-8') as f:
+        f.write(tb)
+    sys.exit(1)

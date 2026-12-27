@@ -1,0 +1,1104 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="UTF-8">
+<title>Terrain Forge – v0.4</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#14161a; --panel:#1d2026; --line:#2c3038; --text:#d8dce3; --muted:#8a919c; --accent:#5aa9e6; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.4 system-ui,Segoe UI,sans-serif; overflow:hidden; }
+  #app { display:flex; height:100%; }
+  #view { flex:1; position:relative; }
+  #view canvas { display:block; }
+  #panel { width:300px; background:var(--panel); border-left:1px solid var(--line); padding:14px; overflow-y:auto; }
+  h1 { font-size:15px; margin:0 0 2px; }
+  .sub { color:var(--muted); margin-bottom:6px; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:16px 0 6px; border-top:1px solid var(--line); padding-top:12px; }
+  label { display:block; margin:7px 0 1px; }
+  label span { float:right; color:var(--accent); font-variant-numeric:tabular-nums; }
+  input[type=range] { width:100%; accent-color:var(--accent); margin:2px 0; }
+  .row { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
+  button { flex:1; background:#2a2f38; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px; cursor:pointer; font:inherit; white-space:nowrap; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#0b1520; border-color:var(--accent); font-weight:600; }
+  button.active { border-color:var(--accent); color:var(--accent); }
+  #stats { position:absolute; left:10px; top:10px; color:#e8ecf2; font-size:12px; background:#0009; padding:4px 8px; border-radius:4px; }
+  #busy { position:absolute; left:50%; top:14px; transform:translateX(-50%); background:#000b; padding:5px 12px; border-radius:14px; display:none; }
+  #status { position:absolute; right:10px; top:10px; color:#e8ecf2; font-size:12px; background:#0009; padding:4px 8px; border-radius:4px; }
+  #camBar { position:absolute; left:50%; bottom:12px; transform:translateX(-50%); display:flex; gap:6px; background:#000a; padding:6px; border-radius:10px; }
+  #camBar button { flex:none; padding:6px 10px; font-size:12px; }
+  #camBar .sep { width:1px; background:#fff3; margin:2px 2px; }
+  #renderBox { position:absolute; right:12px; top:44px; width:min(560px,60%); background:#15181dee; border:1px solid var(--line); border-radius:10px; padding:12px; display:none; box-shadow:0 8px 30px #0008; }
+  #renderBox .rb-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+  #renderBox .rb-head button { flex:none; padding:2px 8px; }
+  #rbStage { color:var(--muted); font-size:12px; white-space:pre-wrap; max-height:160px; overflow:auto; }
+  .rb-bar { height:6px; background:#2a2f38; border-radius:3px; margin:8px 0; overflow:hidden; }
+  #rbFill { height:100%; width:0; background:var(--accent); transition:width .4s; }
+  #rbImg { width:100%; border-radius:6px; display:none; }
+  #renderBox a { flex:1; display:flex; } #renderBox a button { flex:1; }
+  select { width:100%; background:#2a2f38; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px; font:inherit; margin-top:3px; }
+  .chk { display:flex; align-items:center; gap:6px; margin-top:8px; }
+  .chk label { margin:0; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="view">
+    <div id="busy">Bezig met berekenen…</div>
+    <div id="stats"></div>
+    <div id="status"></div>
+    <div id="camBar">
+      <button data-cam="overview">Overzicht</button>
+      <button data-cam="shore">Waterkant</button>
+      <button data-cam="meadow">Weide</button>
+      <button data-cam="forest">Bosrand</button>
+      <button data-cam="ridge">Bergkam</button>
+      <button data-cam="saved" id="camSaved" title="Je eigen opgeslagen standpunt">Mijn standpunt</button>
+      <button id="camSave" title="Huidig standpunt opslaan">Opslaan</button>
+      <div class="sep"></div>
+      <button id="photo" title="Snelle foto van de viewport (browser), 4K PNG">Snelle foto</button>
+      <button id="blenderRender" class="primary" title="Stuur de scène naar Blender en render fotorealistisch met Cycles">Render in Blender</button>
+    </div>
+    <div id="renderBox">
+      <div class="rb-head"><b>Blender-render</b><button id="rbClose" title="Sluiten">✕</button></div>
+      <div id="rbStage">…</div>
+      <div class="rb-bar"><div id="rbFill"></div></div>
+      <div id="rbImgWrap"><img id="rbImg" alt=""></div>
+      <div class="row" id="rbActions" style="display:none">
+        <a id="rbDownload" download><button>Download PNG</button></a>
+        <button id="rbOpen">Open map (met .blend)</button>
+      </div>
+    </div>
+  </div>
+  <div id="panel">
+    <h1>Terrain Forge</h1>
+    <div class="sub">v0.4 · test · vegetatie, camera, foto</div>
+
+    <h2>Terrein</h2>
+    <label>Seed <span id="v-seed"></span></label><input id="seed" type="range" min="1" max="9999" step="1" value="1337">
+    <label>Schaal <span id="v-scale"></span></label><input id="scale" type="range" min="0.5" max="8" step="0.1" value="2.5">
+    <label>Octaven <span id="v-octaves"></span></label><input id="octaves" type="range" min="1" max="10" step="1" value="6">
+    <label>Persistentie <span id="v-persistence"></span></label><input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.5">
+    <label>Bergkammen (ridged) <span id="v-ridge"></span></label><input id="ridge" type="range" min="0" max="1" step="0.01" value="0.35">
+    <label>Hoogte <span id="v-height"></span></label><input id="height" type="range" min="0" max="60" step="1" value="30">
+    <label>Eiland-afval <span id="v-falloff"></span></label><input id="falloff" type="range" min="0" max="1" step="0.01" value="0.4">
+
+    <h2>Erosie</h2>
+    <label>Hydraulisch (druppels ×1000) <span id="v-drops"></span></label><input id="drops" type="range" min="0" max="300" step="10" value="80">
+    <label>Erosiekracht <span id="v-erodeRate"></span></label><input id="erodeRate" type="range" min="0.05" max="0.8" step="0.01" value="0.3">
+    <label>Sediment-capaciteit <span id="v-capacity"></span></label><input id="capacity" type="range" min="1" max="12" step="0.5" value="4">
+    <label>Thermisch (iteraties) <span id="v-thermal"></span></label><input id="thermal" type="range" min="0" max="40" step="1" value="8">
+
+    <h2>Vegetatie</h2>
+    <label>Bomen <span id="v-trees"></span></label><input id="trees" type="range" min="0" max="20000" step="250" value="5000">
+    <label>Struiken <span id="v-bushes"></span></label><input id="bushes" type="range" min="0" max="8000" step="100" value="1500">
+    <label>Varens <span id="v-ferns"></span></label><input id="ferns" type="range" min="0" max="10000" step="100" value="2500">
+    <label>Bloemen <span id="v-flowers"></span></label><input id="flowers" type="range" min="0" max="30000" step="500" value="8000">
+    <label>Gras (plukjes ×1000) <span id="v-grass"></span></label><input id="grass" type="range" min="0" max="200" step="5" value="70">
+    <label>Plantgrootte <span id="v-treeSize"></span></label><input id="treeSize" type="range" min="0.4" max="2.5" step="0.05" value="1">
+    <label>Max. helling bomen <span id="v-treeSlope"></span></label><input id="treeSlope" type="range" min="0.05" max="0.5" step="0.01" value="0.22">
+    <label>Keien <span id="v-rocks"></span></label><input id="rocks" type="range" min="0" max="8000" step="100" value="2000">
+    <label>Detailafstand <span id="v-lod"></span></label><input id="lod" type="range" min="10" max="120" step="5" value="40">
+
+    <h2>Grond</h2>
+    <label>Detail-reliëf <span id="v-bump"></span></label><input id="bump" type="range" min="0" max="3" step="0.05" value="1">
+
+    <h2>Water, sneeuw & licht</h2>
+    <label>Waterniveau <span id="v-water"></span></label><input id="water" type="range" min="0" max="0.6" step="0.01" value="0.18">
+    <label>Sneeuwgrens <span id="v-snow"></span></label><input id="snow" type="range" min="0.4" max="1.05" step="0.01" value="0.74">
+    <label>Zonhoogte <span id="v-elev"></span></label><input id="elev" type="range" min="1" max="80" step="1" value="22">
+    <label>Zonrichting <span id="v-azim"></span></label><input id="azim" type="range" min="0" max="360" step="1" value="210">
+    <label>Nevel <span id="v-haze"></span></label><input id="haze" type="range" min="0" max="1" step="0.01" value="0.35">
+    <div class="chk"><input id="wire" type="checkbox"><label for="wire">Wireframe</label></div>
+
+    <h2>Blender-render</h2>
+    <label>Kwaliteit</label>
+    <select id="rq">
+      <option value="960,32">Snel – 960 px, 32 samples</option>
+      <option value="1920,128" selected>Normaal – 1920 px, 128 samples</option>
+      <option value="2560,256">Hoog – 2560 px, 256 samples</option>
+      <option value="3840,512">Ultra – 3840 px, 512 samples</option>
+    </select>
+    <label>Gras-dichtheid in Blender <span id="v-bgrass"></span></label><input id="bgrass" type="range" min="0" max="800" step="25" value="250">
+    <div class="sub" id="bridgeInfo" style="margin-top:6px;font-size:11px"></div>
+
+    <h2>Resolutie</h2>
+    <label>Raster <span id="v-res"></span></label><input id="res" type="range" min="128" max="512" step="64" value="256">
+
+    <div class="row">
+      <button id="random" class="primary">Willekeurig</button>
+      <button id="export">Heightmap PNG</button>
+    </div>
+    <div class="sub" style="margin-top:14px;font-size:11px">
+      Bomen &amp; struiken: <a href="https://github.com/dgreenheck/ez-tree" target="_blank" style="color:var(--accent)">ez-tree</a> (MIT) ·
+      Varens: <a href="https://polyhaven.com/a/fern_02" target="_blank" style="color:var(--accent)">Poly Haven</a> (CC0)
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+
+const EZTREE_URL='https://unpkg.com/@dgreenheck/ez-tree@1.1.0/build/ez-tree.es.js';
+const statusEl=document.getElementById('status');
+const setStatus=(t)=>{statusEl.textContent=t; statusEl.style.display=t?'block':'none';};
+
+// ================= Ruis =================
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+function makeNoise(seed){
+  const rnd=mulberry32(seed), p=new Uint8Array(256);
+  for(let i=0;i<256;i++)p[i]=i;
+  for(let i=255;i>0;i--){const j=Math.floor(rnd()*(i+1));[p[i],p[j]]=[p[j],p[i]];}
+  const perm=new Uint8Array(512); for(let i=0;i<512;i++)perm[i]=p[i&255];
+  const g=[[1,1],[-1,1],[1,-1],[-1,-1],[1,0],[-1,0],[0,1],[0,-1]];
+  const F2=0.5*(Math.sqrt(3)-1), G2=(3-Math.sqrt(3))/6;
+  const c=(gx,gy,dx,dy)=>{let t=0.5-dx*dx-dy*dy; if(t<0)return 0; t*=t; return t*t*(gx*dx+gy*dy);};
+  return function(x,y){
+    const s=(x+y)*F2, i=Math.floor(x+s), j=Math.floor(y+s), t=(i+j)*G2;
+    const x0=x-(i-t), y0=y-(j-t), i1=x0>y0?1:0, j1=x0>y0?0:1;
+    const x1=x0-i1+G2, y1=y0-j1+G2, x2=x0-1+2*G2, y2=y0-1+2*G2, ii=i&255, jj=j&255;
+    let q=g[perm[ii+perm[jj]]&7], n=c(q[0],q[1],x0,y0);
+    q=g[perm[ii+i1+perm[jj+j1]]&7]; n+=c(q[0],q[1],x1,y1);
+    q=g[perm[ii+1+perm[jj+1]]&7]; n+=c(q[0],q[1],x2,y2);
+    return 70*n;
+  };
+}
+
+// ================= Heightmap =================
+function generateHeightmap(P){
+  const N=P.res, noise=makeNoise(P.seed), h=new Float32Array(N*N);
+  let min=Infinity,max=-Infinity;
+  for(let y=0;y<N;y++)for(let x=0;x<N;x++){
+    const u=x/(N-1), v=y/(N-1);
+    let amp=1,freq=P.scale,sum=0,norm=0;
+    for(let o=0;o<P.octaves;o++){
+      const n=noise(u*freq+o*17.3, v*freq-o*9.1), r=1-Math.abs(n);
+      sum+=amp*((1-P.ridge)*(n*0.5+0.5)+P.ridge*r*r);
+      norm+=amp; amp*=P.persistence; freq*=2;
+    }
+    let val=sum/norm;
+    if(P.falloff>0){const dx=u*2-1,dy=v*2-1,d=Math.min(1,Math.sqrt(dx*dx+dy*dy)); val*=1-P.falloff*Math.pow(d,2.2);}
+    h[y*N+x]=val; if(val<min)min=val; if(val>max)max=val;
+  }
+  const r=max-min||1; for(let i=0;i<h.length;i++)h[i]=(h[i]-min)/r;
+  return h;
+}
+
+// ================= Hydraulische erosie (druppel-simulatie) =================
+function hydraulicErosion(h,N,P,erodeMap,depositMap){
+  const drops=Math.round(P.drops*1000*(N*N)/(256*256));
+  if(!drops) return;
+  const rnd=mulberry32(P.seed*7919+1);
+  const inertia=0.05, minSlope=0.01, deposit=0.3, evaporate=0.015, gravity=4, maxLife=40, R=3;
+  const bo=[], bw=[]; let ws=0;
+  for(let oy=-R;oy<=R;oy++)for(let ox=-R;ox<=R;ox++){const d=Math.sqrt(ox*ox+oy*oy); if(d<=R){bo.push([ox,oy]); const w=1-d/R; bw.push(w); ws+=w;}}
+  for(let k=0;k<bw.length;k++)bw[k]/=ws;
+  const g=[0,0,0];
+  const sample=(x,y)=>{const xi=x|0,yi=y|0,fx=x-xi,fy=y-yi,i=yi*N+xi,a=h[i],b=h[i+1],c=h[i+N],d=h[i+N+1];
+    g[0]=a*(1-fx)*(1-fy)+b*fx*(1-fy)+c*(1-fx)*fy+d*fx*fy; g[1]=(b-a)*(1-fy)+(d-c)*fy; g[2]=(c-a)*(1-fx)+(d-b)*fx;};
+  for(let n=0;n<drops;n++){
+    let x=rnd()*(N-2), y=rnd()*(N-2), dx=0, dy=0, speed=1, water=1, sed=0;
+    for(let life=0;life<maxLife;life++){
+      const xi=x|0, yi=y|0, fx=x-xi, fy=y-yi, idx=yi*N+xi;
+      sample(x,y); const hOld=g[0];
+      dx=dx*inertia-g[1]*(1-inertia); dy=dy*inertia-g[2]*(1-inertia);
+      const len=Math.hypot(dx,dy); if(len<1e-9) break;
+      dx/=len; dy/=len; x+=dx; y+=dy;
+      if(x<0||y<0||x>=N-1||y>=N-1) break;
+      sample(x,y); const dh=g[0]-hOld;
+      const cap=Math.max(-dh,minSlope)*speed*water*P.capacity;
+      if(sed>cap||dh>0){
+        const amt=dh>0?Math.min(dh,sed):(sed-cap)*deposit;
+        sed-=amt;
+        h[idx]+=amt*(1-fx)*(1-fy); h[idx+1]+=amt*fx*(1-fy); h[idx+N]+=amt*(1-fx)*fy; h[idx+N+1]+=amt*fx*fy;
+        depositMap[idx]+=amt;
+      }else{
+        const amt=Math.min((cap-sed)*P.erodeRate,-dh);
+        for(let k=0;k<bo.length;k++){
+          const ex=xi+bo[k][0], ey=yi+bo[k][1]; if(ex<0||ey<0||ex>=N||ey>=N) continue;
+          const j=ey*N+ex, w=amt*bw[k], d=h[j]<w?h[j]:w;
+          h[j]-=d; erodeMap[j]+=d; sed+=d;
+        }
+      }
+      speed=Math.sqrt(Math.max(0,speed*speed+dh*gravity)); water*=1-evaporate;
+    }
+  }
+}
+
+// ================= Thermische erosie =================
+function thermalErosion(h,N,iters){
+  const talus=2.2/N, nb=[1,-1,N,-N];
+  for(let it=0;it<iters;it++)
+    for(let y=1;y<N-1;y++)for(let x=1;x<N-1;x++){
+      const i=y*N+x;
+      for(const o of nb){const d=h[i]-h[i+o]; if(d>talus){const m=(d-talus)*0.25; h[i]-=m; h[i+o]+=m;}}
+    }
+}
+
+// ================= GLSL-hulpfuncties =================
+const GLSL_NOISE=`
+float tf_hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float tf_vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.-2.*f);
+  return mix(mix(tf_hash(i),tf_hash(i+vec2(1,0)),u.x), mix(tf_hash(i+vec2(0,1)),tf_hash(i+vec2(1,1)),u.x),u.y); }
+const mat2 TF_M=mat2(1.6,1.2,-1.2,1.6);
+float tf_fbm(vec2 p){ float s=0., a=.5; for(int i=0;i<5;i++){ s+=a*tf_vnoise(p); p=TF_M*p; a*=.5; } return s/0.97; }
+float tf_fbm3(vec2 p){ float s=0., a=.5; for(int i=0;i<3;i++){ s+=a*tf_vnoise(p); p=TF_M*p; a*=.5; } return s/0.875; }
+float tf_tri(vec3 p, vec3 w){ return tf_fbm3(p.zy)*w.x + tf_fbm3(p.xz)*w.y + tf_fbm3(p.xy)*w.z; }`;
+const GLSL_PERTURB=`
+vec3 tf_perturb(vec3 sp, vec3 sn, vec2 dH, float fd){
+  vec3 sx=normalize(dFdx(sp)), sy=normalize(dFdy(sp));
+  vec3 r1=cross(sy,sn), r2=cross(sn,sx);
+  float det=dot(sx,r1)*fd;
+  vec3 g=sign(det)*(dH.x*r1+dH.y*r2);
+  return normalize(abs(det)*sn-g);
+}`;
+const windU={uTime:{value:0}};      // wind staat stil in de viewport (tijd blijft 0)
+const waterTime={value:0};          // alleen het water beweegt
+
+// ================= Grond-shader =================
+const terrU={uWater:{value:0.18},uSnow:{value:0.74},uBump:{value:1}};
+const terrainMat=new THREE.MeshStandardMaterial({roughness:0.92,envMapIntensity:0.45});
+terrainMat.onBeforeCompile=(sh)=>{
+  Object.assign(sh.uniforms,terrU);
+  sh.vertexShader=sh.vertexShader
+    .replace('#include <common>',`#include <common>
+      attribute vec4 aTerr; attribute float aForest;
+      varying vec4 vTerr; varying float vForest; varying vec3 vWP; varying vec3 vWN;`)
+    .replace('#include <begin_vertex>',`#include <begin_vertex>
+      vTerr=aTerr; vForest=aForest;
+      vWN=normalize(mat3(modelMatrix)*objectNormal);
+      vWP=(modelMatrix*vec4(transformed,1.)).xyz;`);
+  sh.fragmentShader=sh.fragmentShader
+    .replace('#include <common>',`#include <common>
+      uniform float uWater; uniform float uSnow; uniform float uBump;
+      varying vec4 vTerr; varying float vForest; varying vec3 vWP; varying vec3 vWN;
+      ${GLSL_NOISE}${GLSL_PERTURB}`)
+    .replace('#include <color_fragment>',`#include <color_fragment>
+      vec3 wn=normalize(vWN);
+      vec3 tw=pow(abs(wn),vec3(4.)); tw/=(tw.x+tw.y+tw.z);
+      float h=vTerr.x, ero=vTerr.y, dep=vTerr.z, cav=vTerr.w;
+      float slope=1.-wn.y;
+      vec2 xz=vWP.xz;
+      float nL=tf_fbm(xz*0.035), nM=tf_fbm(xz*0.25), nS=tf_fbm(xz*2.3), nXS=tf_fbm3(xz*9.);
+      float nR=tf_tri(vWP*0.7,tw), nRf=tf_tri(vWP*3.5,tw);
+
+      vec3 grass=mix(vec3(0.17,0.25,0.07),vec3(0.33,0.34,0.13),smoothstep(0.35,0.7,nL));
+      grass=mix(grass,vec3(0.27,0.21,0.14),smoothstep(0.58,0.78,nM)*0.55);
+      grass*=0.72+0.45*nS+0.2*(nXS-0.5);
+      vec3 forestFloor=vec3(0.11,0.10,0.06)*(0.7+0.6*nS);
+      grass=mix(grass,forestFloor,clamp(vForest,0.,1.));
+      float alp=smoothstep(uSnow-0.16,uSnow-0.02,h+(nL-0.5)*0.06);
+      grass=mix(grass,vec3(0.36,0.34,0.24)*(0.8+0.4*nS),alp*0.6);
+      grass=mix(grass,vec3(0.33,0.31,0.24)*(0.7+0.5*nS),smoothstep(0.2,0.3,slope+(nM-0.5)*0.1)*0.4);
+
+      float strata=sin(vWP.y*2.1+nR*6.)*0.5+0.5;
+      vec3 rock=mix(vec3(0.30,0.28,0.26),vec3(0.50,0.46,0.40),strata*0.55+nR*0.45);
+      rock*=0.68+0.6*nRf;
+      float cracks=smoothstep(0.05,0.0,abs(nRf-0.5))*0.5;
+      rock*=1.-cracks;
+      rock=mix(rock,rock*vec3(0.72,0.66,0.58),clamp(ero*1.2,0.,1.));
+
+      vec3 sed=vec3(0.40,0.34,0.25)*(0.7+0.5*nS)*(0.85+0.3*nXS);
+      vec3 sand=vec3(0.68,0.60,0.44)*(0.85+0.25*nS);
+      float wet=smoothstep(uWater+0.012,uWater,h);
+      sand=mix(sand,sand*0.6,wet);
+      vec3 snow=vec3(0.92,0.94,0.98)*(0.93+0.07*nM);
+
+      float wSand=1.-smoothstep(uWater+0.004,uWater+0.02+nM*0.012,h);
+      float wRock=smoothstep(0.24,0.40,slope+(nM-0.5)*0.14+ero*0.08);
+      float wSed=smoothstep(0.35,0.85,dep+(nS-0.5)*0.15)*(1.-wRock)*0.85;
+      float wSnow=smoothstep(uSnow,uSnow+0.05,h+(nL-0.5)*0.08)*(1.-smoothstep(0.30,0.5,slope+(nM-0.5)*0.2));
+
+      vec3 alb=grass;
+      alb=mix(alb,sed,wSed);
+      alb=mix(alb,rock,wRock);
+      alb=mix(alb,sand,wSand);
+      alb=mix(alb,snow,wSnow);
+      float depth=clamp((uWater-h)*10.,0.,1.);
+      alb=mix(alb,alb*vec3(0.35,0.48,0.55),depth);
+      alb*=mix(1.,0.55,cav*(1.-wSnow*0.6));
+      diffuseColor.rgb=alb;
+
+      float tRough=mix(0.96,0.82,wRock);
+      tRough=mix(tRough,0.9,wSed);
+      tRough=mix(tRough,mix(0.92,0.3,wet),wSand);
+      tRough=mix(tRough,0.55,wSnow);
+      tRough=mix(tRough,0.45,clamp(ero,0.,1.)*wRock*0.7);
+      float tBump=mix(nS*0.25+nXS*0.12, nRf*0.7+strata*0.25+nR*0.5-cracks, wRock);
+      tBump=mix(tBump,nS*0.35+nXS*0.25,wSed);
+      tBump=mix(tBump,nM*0.1,wSnow);
+      tBump=mix(tBump,nXS*0.05,wSand);`)
+    .replace('#include <roughnessmap_fragment>',`#include <roughnessmap_fragment>
+      roughnessFactor=tRough;`)
+    .replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+      normal=tf_perturb(-vViewPosition,normal,vec2(dFdx(tBump),dFdy(tBump))*uBump,faceDirection);`);
+};
+
+// ================= Water =================
+const waterMat=new THREE.MeshStandardMaterial({color:0x1b4660,transparent:true,opacity:0.84,roughness:0.05,metalness:0.0,envMapIntensity:1.3});
+waterMat.onBeforeCompile=(sh)=>{
+  sh.uniforms.uTime=waterTime;
+  sh.vertexShader=sh.vertexShader
+    .replace('#include <common>','#include <common>\nvarying vec3 vWP;')
+    .replace('#include <begin_vertex>','#include <begin_vertex>\nvWP=(modelMatrix*vec4(transformed,1.)).xyz;');
+  sh.fragmentShader=sh.fragmentShader
+    .replace('#include <common>',`#include <common>\nuniform float uTime; varying vec3 vWP;\n${GLSL_NOISE}${GLSL_PERTURB}`)
+    .replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+      float wb=tf_fbm(vWP.xz*0.45+vec2(uTime*0.12,uTime*0.07))*0.6+tf_fbm3(vWP.xz*1.6-vec2(uTime*0.2,-uTime*0.15))*0.4;
+      float wFade=1.-smoothstep(60.,260.,length(vViewPosition));
+      normal=tf_perturb(-vViewPosition,normal,vec2(dFdx(wb),dFdy(wb))*0.6*wFade,faceDirection);`);
+};
+
+// ================= Wind voor planten =================
+// Zwaai van de hele plant + trilling van bladeren; werkt met InstancedMesh.
+function addWind(mat,amp,flutter){
+  const A=amp.toFixed(4), F=flutter.toFixed(4);
+  mat.onBeforeCompile=(sh)=>{
+    sh.uniforms.uTime=windU.uTime;
+    sh.vertexShader=sh.vertexShader
+      .replace('#include <common>','#include <common>\nuniform float uTime;')
+      .replace('#include <begin_vertex>',`#include <begin_vertex>
+        #ifdef USE_INSTANCING
+          vec3 ip=vec3(instanceMatrix[3][0],instanceMatrix[3][1],instanceMatrix[3][2]);
+        #else
+          vec3 ip=vec3(0.);
+        #endif
+        float sw=sin(uTime*1.1+ip.x*0.37+ip.z*0.21)*0.6+sin(uTime*2.3+ip.z*0.5+ip.x*0.2)*0.4;
+        float fl=sin(uTime*7.+position.x*23.+position.z*17.+ip.x*3.);
+        float k=max(position.y,0.);
+        transformed.x+=sw*${A}*k*k+fl*${F}*k;
+        transformed.z+=sw*${A}*0.6*k*k-fl*${F}*0.7*k;`);
+  };
+  mat.customProgramCacheKey=()=>'wind'+A+'_'+F;
+  return mat;
+}
+
+// ================= Scene =================
+const view=document.getElementById('view');
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=0.55;
+view.prepend(renderer.domElement);
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(45,1,0.05,6000);
+camera.position.set(105,70,125);
+const controls=new OrbitControls(camera,renderer.domElement);
+controls.enableDamping=true; controls.maxPolarAngle=Math.PI*0.52; controls.minDistance=0.3; controls.target.set(0,8,0);
+
+const sky=new Sky(); sky.scale.setScalar(4500); scene.add(sky);
+const su=sky.material.uniforms;
+su.turbidity.value=6; su.rayleigh.value=1.6; su.mieCoefficient.value=0.005; su.mieDirectionalG.value=0.8;
+const hemi=new THREE.HemisphereLight(0xcfe3ff,0x5a4a36,0.9); scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xffffff,4.2);
+sun.castShadow=true; sun.shadow.mapSize.set(4096,4096); sun.shadow.bias=-0.0004; sun.shadow.normalBias=0.05;
+Object.assign(sun.shadow.camera,{left:-115,right:115,top:115,bottom:-115,near:1,far:700});
+scene.add(sun, sun.target);
+scene.fog=new THREE.FogExp2(0xbfd2e4,0.002);
+const pmrem=new THREE.PMREMGenerator(renderer); let envRT=null;
+const sunDir=new THREE.Vector3();
+
+function updateSun(P){
+  const phi=THREE.MathUtils.degToRad(90-P.elev), theta=THREE.MathUtils.degToRad(P.azim);
+  sunDir.setFromSphericalCoords(1,phi,theta);
+  su.sunPosition.value.copy(sunDir);
+  const low=1-THREE.MathUtils.smoothstep(P.elev,2,30);
+  sun.color.setRGB(1,1-0.35*low,1-0.6*low);
+  sun.intensity=4.2*THREE.MathUtils.smoothstep(P.elev,0,8)+0.2;
+  const fogC=new THREE.Color(0xbfd2e4).lerp(new THREE.Color(0xe8c9a8),low*0.7);
+  scene.fog.color.copy(fogC); scene.fog.density=0.0004+P.haze*0.0045;
+  const envScene=new THREE.Scene(); const s2=new Sky(); s2.scale.setScalar(1000);
+  s2.material.uniforms.sunPosition.value.copy(sunDir);
+  for(const k of ['turbidity','rayleigh','mieCoefficient','mieDirectionalG']) s2.material.uniforms[k].value=su[k].value;
+  envScene.add(s2);
+  if(envRT) envRT.dispose(); envRT=pmrem.fromScene(envScene); scene.environment=envRT.texture;
+  scene.environmentIntensity=0.35;
+  updateShadowFrustum();
+}
+// Schaduw volgt de camera: dichtbij = scherpe schaduwen, ver weg = hele eiland
+function updateShadowFrustum(){
+  const t=controls.target, d=camera.position.distanceTo(t);
+  const ext=THREE.MathUtils.clamp(d*0.75+8,10,115);
+  const c=sun.shadow.camera;
+  c.left=-ext; c.right=ext; c.top=ext; c.bottom=-ext; c.updateProjectionMatrix();
+  const center=ext>=115?new THREE.Vector3(0,0,0):camera.position.clone().lerp(t,0.5);
+  sun.target.position.copy(center);
+  sun.position.copy(center).addScaledVector(sunDir,300);
+}
+
+const SIZE=160;
+let terrain=null, water=null, heights=null, erodeMap=null, depositMap=null, forestMap=null, N=0, P=null;
+
+function heightAt(u,v){
+  u=Math.min(1,Math.max(0,u)); v=Math.min(1,Math.max(0,v));
+  const x=u*(N-1), y=v*(N-1), xi=Math.min(N-2,x|0), yi=Math.min(N-2,y|0), fx=x-xi, fy=y-yi, i=yi*N+xi;
+  return heights[i]*(1-fx)*(1-fy)+heights[i+1]*fx*(1-fy)+heights[i+N]*(1-fx)*fy+heights[i+N+1]*fx*fy;
+}
+function slopeAt(u,v){
+  const e=1/(N-1), cell=SIZE/(N-1);
+  const gx=(heightAt(u+e,v)-heightAt(u-e,v))*P.height/(2*cell);
+  const gy=(heightAt(u,v+e)-heightAt(u,v-e))*P.height/(2*cell);
+  return 1-1/Math.sqrt(1+gx*gx+gy*gy);
+}
+const mapAt=(m,u,v)=>m[Math.round(v*(N-1))*N+Math.round(u*(N-1))];
+const groundY=(x,z)=>{const u=x/SIZE+0.5,v=z/SIZE+0.5; return (u<0||u>1||v<0||v>1)?0:heightAt(u,v)*P.height;};
+
+// ================= Vegetatie-systeem met detailniveaus (LOD) =================
+// Elke soort heeft "tiers": dichtbij hoog detail, verder weg eenvoudiger, heel ver weg niets of low-poly.
+class Veg{
+  constructor(tiers){ this.tiers=tiers; this.meshes=[]; this.M=[]; this.C=[]; }
+  setTiers(t){ this.tiers=t; }
+  clear(){ this.M=[]; this.C=[]; }
+  add(m4,col){ m4.toArray(this.M,this.M.length); this.C.push(col.r,col.g,col.b); }
+  get n(){ return this.C.length/3; }
+  dispose(){ for(const row of this.meshes) for(const m of row){ scene.remove(m); m.dispose(); } this.meshes=[]; this.Mf=null; }
+  build(){
+    this.dispose();
+    this.Mf=new Float32Array(this.M); this.Cf=new Float32Array(this.C);
+    const cap=Math.max(1,this.n);
+    this.meshes=this.tiers.map(t=>t.parts.map(p=>{
+      const m=new THREE.InstancedMesh(p.geo,p.mat,cap);
+      m.instanceColor=new THREE.InstancedBufferAttribute(new Float32Array(cap*3),3);
+      m.count=0; m.frustumCulled=false; m.castShadow=!!p.shadow; m.receiveShadow=true;
+      scene.add(m); return m;
+    }));
+  }
+  update(cam,lod){
+    if(!this.Mf) return;
+    const T=this.tiers.length, counts=new Array(T).fill(0), lim=this.tiers.map(t=>{const d=t.f*lod; return d*d;});
+    const n=this.n, M=this.Mf, C=this.Cf, cx=cam.x, cy=cam.y, cz=cam.z;
+    for(let i=0;i<n;i++){
+      const dx=M[i*16+12]-cx, dy=M[i*16+13]-cy, dz=M[i*16+14]-cz, d2=dx*dx+dy*dy+dz*dz;
+      for(let t=0;t<T;t++){
+        if(d2<lim[t]){
+          const idx=counts[t]++;
+          for(const m of this.meshes[t]){ m.instanceMatrix.array.set(M.subarray(i*16,i*16+16),idx*16); m.instanceColor.array.set(C.subarray(i*3,i*3+3),idx*3); }
+          break;
+        }
+      }
+    }
+    for(let t=0;t<T;t++) for(const m of this.meshes[t]){ m.count=counts[t]; m.instanceMatrix.needsUpdate=true; m.instanceColor.needsUpdate=true; }
+  }
+}
+
+// ---- Low-poly geometrie voor grote afstand (en als terugval als downloads mislukken) ----
+function colored(geo,hex){const c=new THREE.Color(hex),a=new Float32Array(geo.attributes.position.count*3);for(let i=0;i<a.length;i+=3){a[i]=c.r;a[i+1]=c.g;a[i+2]=c.b;}geo.setAttribute('color',new THREE.BufferAttribute(a,3));return geo;}
+function normH(geo){geo.computeBoundingBox(); const s=1/geo.boundingBox.max.y; geo.scale(s,s,s); return geo;}
+const trunkHex=0x4b3624;
+const farPine=normH(mergeGeometries([
+  colored(new THREE.CylinderGeometry(0.07,0.11,0.7,5).translate(0,0.35,0),trunkHex).toNonIndexed(),
+  colored(new THREE.ConeGeometry(0.55,1.3,7).translate(0,1.05,0),0x2c4a26).toNonIndexed(),
+  colored(new THREE.ConeGeometry(0.42,1.0,7).translate(0,1.55,0),0x325528).toNonIndexed(),
+  colored(new THREE.ConeGeometry(0.28,0.8,7).translate(0,2.0,0),0x38602c).toNonIndexed(),
+]));
+const farBroad=normH(mergeGeometries([
+  colored(new THREE.CylinderGeometry(0.08,0.12,0.8,5).translate(0,0.4,0),trunkHex).toNonIndexed(),
+  colored(new THREE.IcosahedronGeometry(0.62,1).scale(1,0.85,1).translate(0,1.2,0),0x4c6e2c),
+  colored(new THREE.IcosahedronGeometry(0.42,1).translate(0.28,1.45,0.1),0x557a32),
+]));
+const farBush=normH(colored(new THREE.IcosahedronGeometry(0.5,1).scale(1.2,0.7,1.2).translate(0,0.35,0),0x46632a));
+[farPine,farBroad,farBush].forEach(g=>g.computeVertexNormals());
+const farMat=new THREE.MeshStandardMaterial({vertexColors:true,roughness:0.9,flatShading:true});
+
+// Soorten: begint met alleen low-poly; ez-tree vervangt dit zodra het geladen is.
+const species={
+  pine:{ vegs:[new Veg([{f:Infinity,parts:[{geo:farPine,mat:farMat,shadow:true}]}])] },
+  broad:{ vegs:[new Veg([{f:Infinity,parts:[{geo:farBroad,mat:farMat,shadow:true}]}])] },
+  bush:{ vegs:[new Veg([{f:3,parts:[{geo:farBush,mat:farMat,shadow:true}]}])] },
+  fern:{ vegs:[] },
+};
+
+// ---- Gras: plukjes losse sprieten, met wind en vervaging op afstand ----
+const grassGeo=(()=>{
+  const rnd=mulberry32(77), pos=[], hAttr=[], idx=[]; let base=0;
+  for(let b=0;b<9;b++){
+    const r=Math.sqrt(rnd())*0.9, a=rnd()*Math.PI*2, bx=Math.cos(a)*r, bz=Math.sin(a)*r;
+    const yaw=rnd()*Math.PI*2, cx=Math.cos(yaw), sz=Math.sin(yaw), w=0.045+rnd()*0.03, hh=0.6+rnd()*0.45;
+    const lean=0.15+rnd()*0.35, la=rnd()*Math.PI*2, lx=Math.cos(la)*lean, lz=Math.sin(la)*lean;
+    const lv=[[0,1],[0.35,0.85],[0.7,0.55],[1,0]];
+    for(const [t,wf] of lv){
+      const y=t*hh, off=t*t, px=bx+lx*off, pz=bz+lz*off;
+      if(t<1){ pos.push(px-cx*w*wf,y,pz-sz*w*wf, px+cx*w*wf,y,pz+sz*w*wf); hAttr.push(t,t); }
+      else { pos.push(px,y,pz); hAttr.push(t); }
+    }
+    // 3 lagen quads + punt
+    for(let s=0;s<2;s++){const i=base+s*2; idx.push(i,i+1,i+3, i,i+3,i+2);}
+    idx.push(base+4,base+5,base+6);
+    base+=7;
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('aH',new THREE.Float32BufferAttribute(hAttr,1));
+  g.setIndex(idx); g.computeVertexNormals();
+  return g;
+})();
+const grassU={uFade:{value:24}};
+const grassMat=new THREE.MeshStandardMaterial({side:THREE.DoubleSide,roughness:0.8,envMapIntensity:0.5});
+grassMat.onBeforeCompile=(sh)=>{
+  sh.uniforms.uTime=windU.uTime; sh.uniforms.uFade=grassU.uFade;
+  sh.vertexShader=sh.vertexShader
+    .replace('#include <common>',`#include <common>
+      attribute float aH; varying float vH; uniform float uTime; uniform float uFade; ${GLSL_NOISE}`)
+    .replace('#include <beginnormal_vertex>','vec3 objectNormal=vec3(0.,1.,0.);')
+    .replace('#include <begin_vertex>',`#include <begin_vertex>
+      vH=aH;
+      vec3 ip=vec3(instanceMatrix[3][0],instanceMatrix[3][1],instanceMatrix[3][2]);
+      float fd=1.-smoothstep(uFade*0.6,uFade,distance(ip,cameraPosition));
+      float wind=(tf_vnoise(ip.xz*0.12+uTime*vec2(0.55,0.3))-0.45)*2.;
+      float gust=sin(uTime*2.4+ip.x*1.3+ip.z*0.9)*0.12;
+      transformed.x+=(wind*0.45+gust)*aH*aH;
+      transformed.z+=(wind*0.25)*aH*aH;
+      transformed.y*=fd;`);
+  sh.fragmentShader=sh.fragmentShader
+    .replace('#include <common>','#include <common>\nvarying float vH;')
+    .replace('#include <color_fragment>','#include <color_fragment>\ndiffuseColor.rgb*=mix(0.3,1.2,vH);');
+};
+const grassVeg=new Veg([{f:0.6,parts:[{geo:grassGeo,mat:grassMat,shadow:false}]}]);
+
+// ---- Bloemen: steel + bloemhoofdje (kleur per instantie) ----
+const flowerGeo=(()=>{
+  const parts=[colored(new THREE.CylinderGeometry(0.012,0.018,1,3).translate(0,0.5,0),0x3d6b24).toNonIndexed()];
+  for(let i=0;i<5;i++){const a=i/5*Math.PI*2; parts.push(colored(new THREE.CircleGeometry(0.09,5).scale(1,0.55,1).rotateX(-Math.PI/2+0.35).translate(0,0,0.08).rotateY(a).translate(0,1,0),0xffffff).toNonIndexed());}
+  parts.push(colored(new THREE.SphereGeometry(0.045,6,4).translate(0,1.01,0),0xe8c440).toNonIndexed());
+  for(const p of parts){ if(p.attributes.uv) p.deleteAttribute('uv'); }
+  const g=mergeGeometries(parts); g.computeVertexNormals(); return g;
+})();
+const flowerMat=addWind(new THREE.MeshStandardMaterial({vertexColors:true,roughness:0.7,side:THREE.DoubleSide}),0.15,0.01);
+const flowerVeg=new Veg([{f:0.7,parts:[{geo:flowerGeo,mat:flowerMat,shadow:false}]}]);
+
+// ---- Keien ----
+const boulderGeo=(()=>{
+  const g=new THREE.IcosahedronGeometry(1,2), pos=g.attributes.position, n=makeNoise(4242), v=new THREE.Vector3();
+  for(let i=0;i<pos.count;i++){v.fromBufferAttribute(pos,i); const d=1+0.28*n(v.x*1.7+v.z,v.y*1.7-v.x)+0.12*n(v.x*4,v.z*4+v.y); v.multiplyScalar(d); v.y=v.y<-0.2?-0.2+(v.y+0.2)*0.3:v.y; pos.setXYZ(i,v.x,v.y,v.z);}
+  g.computeVertexNormals(); return g;
+})();
+const boulderMat=new THREE.MeshStandardMaterial({color:0x8a8278,roughness:0.9});
+boulderMat.onBeforeCompile=(sh)=>{ // korrel + reliëf op de keien
+  sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nvarying vec3 vOP;').replace('#include <begin_vertex>','#include <begin_vertex>\nvOP=position;');
+  sh.fragmentShader=sh.fragmentShader
+    .replace('#include <common>',`#include <common>\nvarying vec3 vOP;\n${GLSL_NOISE}${GLSL_PERTURB}`)
+    .replace('#include <color_fragment>',`#include <color_fragment>
+      float bn=tf_fbm3(vOP.xz*3.+vOP.y*2.)*0.6+tf_fbm3(vOP.xy*9.)*0.4;
+      diffuseColor.rgb*=0.6+0.6*bn;
+      diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.22,0.28,0.12),smoothstep(0.25,0.7,vOP.y)*smoothstep(0.45,0.7,bn)*0.6);`)
+    .replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+      normal=tf_perturb(-vViewPosition,normal,vec2(dFdx(bn),dFdy(bn))*1.5,faceDirection);`);
+};
+const boulderVeg=new Veg([{f:Infinity,parts:[{geo:boulderGeo,mat:boulderMat,shadow:true}]}]); boulderVeg.key='boulder';
+flowerVeg.colorIdx=[];
+
+const allVegs=()=>[...species.pine.vegs,...species.broad.vegs,...species.bush.vegs,...species.fern.vegs,grassVeg,flowerVeg,boulderVeg];
+
+// ================= Assets laden (ez-tree + Poly Haven) =================
+function toStd(m){ return new THREE.MeshStandardMaterial({map:m.map||null,normalMap:m.normalMap||null,color:m.color?m.color.clone():0xffffff,roughness:0.9}); }
+function scaleLv(o,key,f,min){const v=o[key]; if(typeof v==='number') o[key]=Math.max(min,Math.round(v*f)); else if(v&&typeof v==='object') for(const k in v) if(typeof v[k]==='number') v[k]=Math.max(min,Math.round(v[k]*f));}
+
+async function loadTrees(){
+  setStatus('Bomen laden (ez-tree)…');
+  const { Tree } = await import(EZTREE_URL);
+  const make=(key,preset,seed,farGeo,tiers)=>{
+    const t=new Tree(); t.loadPreset(preset); t.options.seed=seed; t.generate();
+    const hiB=t.branchesMesh.geometry.clone(), hiL=t.leavesMesh.geometry.clone();
+    const bark=addWind(toStd(t.branchesMesh.material),0.012,0);
+    const lm=t.leavesMesh.material;
+    const leaf=addWind(new THREE.MeshStandardMaterial({map:lm.map,color:lm.color?lm.color.clone():0xffffff,alphaTest:0.5,side:THREE.DoubleSide,roughness:0.75}),0.012,0.004);
+    // middelste detailniveau: minder takdelen en minder (grotere) bladeren
+    const o=t.options;
+    scaleLv(o.branch,'sections',0.35,2); scaleLv(o.branch,'segments',0.5,3);
+    if(o.leaves){ o.leaves.count=Math.max(1,Math.round(o.leaves.count*0.25)); o.leaves.size*=1.8; }
+    t.generate();
+    const midB=t.branchesMesh.geometry.clone(), midL=t.leavesMesh.geometry.clone();
+    // normaliseer naar hoogte 1, stam op y=0
+    const box=new THREE.Box3(); hiB.computeBoundingBox(); hiL.computeBoundingBox();
+    box.copy(hiB.boundingBox).union(hiL.boundingBox);
+    const s=1/Math.max(0.001,box.max.y);
+    for(const g of [hiB,hiL,midB,midL]) g.scale(s,s,s);
+    const tri=(g)=>(g.index?g.index.count:g.attributes.position.count)/3;
+    console.log(`[ez-tree] ${preset}: hoog ${Math.round(tri(hiB)+tri(hiL))} driehoeken, midden ${Math.round(tri(midB)+tri(midL))}`);
+    const veg=new Veg([
+      {f:tiers[0],parts:[{geo:hiB,mat:bark,shadow:true},{geo:hiL,mat:leaf,shadow:true}]},
+      {f:tiers[1],parts:[{geo:midB,mat:bark,shadow:true},{geo:midL,mat:leaf,shadow:true}]},
+      {f:tiers[2],parts:[{geo:farGeo,mat:farMat,shadow:true}]},
+    ]);
+    // voor de Blender-export: volledig detail, schone materialen
+    veg.key=key;
+    veg.exportParts=[
+      {name:`${key}_bark`,geo:hiB,mat:Object.assign(new THREE.MeshStandardMaterial({map:bark.map,normalMap:bark.normalMap,color:bark.color,roughness:0.9}),{name:`tf_bark_${key}`})},
+      {name:`${key}_leaves`,geo:hiL,mat:Object.assign(new THREE.MeshStandardMaterial({map:leaf.map,color:leaf.color,alphaTest:0.5,side:THREE.DoubleSide,roughness:0.7}),{name:`tf_leaf_${key}`})},
+    ];
+    return veg;
+  };
+  const T=[0.35,0.8,Infinity];
+  for(const k of ['pine','broad','bush']) species[k].vegs.forEach(v=>v.dispose());
+  species.pine.vegs=[make('pine_0','Pine Medium',11,farPine,T),make('pine_1','Pine Large',23,farPine,T),make('pine_2','Pine Small',37,farPine,T)];
+  species.broad.vegs=[make('broad_0','Oak Medium',5,farBroad,T),make('broad_1','Ash Medium',17,farBroad,T),make('broad_2','Aspen Medium',29,farBroad,T)];
+  species.bush.vegs=[make('bush_0','Bush 1',3,farBush,[0.5,1.2,3]),make('bush_1','Bush 2',8,farBush,[0.5,1.2,3]),make('bush_2','Bush 3',13,farBush,[0.5,1.2,3])];
+}
+
+async function loadFerns(){
+  setStatus('Varens laden (Poly Haven)…');
+  const id='fern_02';
+  const files=await (await fetch(`https://api.polyhaven.com/files/${id}`)).json();
+  const g=files.gltf['1k'].gltf, remap={};
+  for(const [k,v] of Object.entries(g.include||{})) remap[k]=v.url;
+  const manager=new THREE.LoadingManager();
+  manager.setURLModifier(u=>{for(const k in remap) if(u.endsWith(k)) return remap[k]; return u;});
+  const gltf=await new GLTFLoader(manager).loadAsync(g.url);
+  const alpha=await new THREE.TextureLoader().loadAsync(`https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/${id}/${id}_alpha_1k.jpg`);
+  alpha.flipY=false;
+  gltf.scene.updateMatrixWorld(true);
+  const vegs=[];
+  gltf.scene.traverse(o=>{
+    if(!o.isMesh) return;
+    const geo=o.geometry.clone().applyMatrix4(o.matrixWorld);
+    geo.computeBoundingBox(); const b=geo.boundingBox, c=new THREE.Vector3(); b.getCenter(c);
+    geo.translate(-c.x,-b.min.y,-c.z);
+    const s=1/Math.max(0.001,b.max.y-b.min.y); geo.scale(s,s,s);
+    const mat=o.material.clone(); mat.alphaMap=alpha; mat.alphaTest=0.5; mat.transparent=false; mat.side=THREE.DoubleSide;
+    addWind(mat,0.05,0.006);
+    const v=new Veg([{f:0.9,parts:[{geo,mat,shadow:true}]}]); v.key=`fern_${vegs.length}`;
+    vegs.push(v);
+  });
+  species.fern.vegs.forEach(v=>v.dispose());
+  species.fern.vegs=vegs;
+}
+
+// ================= Plaatsing =================
+function placeVegetation(){
+  for(const v of allVegs()) v.clear();
+  flowerVeg.colorIdx=[];
+  forestMap=new Float32Array(N*N);
+  const sm=THREE.MathUtils.smoothstep, rnd=mulberry32(P.seed*31+7), clump=makeNoise(P.seed+99), patch=makeNoise(P.seed+555);
+  const m=new THREE.Matrix4(), q=new THREE.Quaternion(), s=new THREE.Vector3(), p=new THREE.Vector3(), e=new THREE.Euler(), col=new THREE.Color();
+  const pick=(arr)=>arr[Math.floor(rnd()*arr.length)];
+  const put=(veg,u,v,h,scale,sy,tilt,c,sink=0.05)=>{
+    p.set((u-0.5)*SIZE,h*P.height-sink*scale,(v-0.5)*SIZE);
+    q.setFromEuler(e.set((rnd()-0.5)*tilt,rnd()*Math.PI*2,(rnd()-0.5)*tilt));
+    s.set(scale,scale*sy,scale); m.compose(p,q,s); veg.add(m,c);
+  };
+  const S=P.treeSize;
+  let counts={trees:0,bushes:0,ferns:0,flowers:0,grass:0,rocks:0};
+
+  // Bomen: bosvlekken, naaldbomen hoger op de berg
+  for(let tries=0; counts.trees<P.trees && tries<P.trees*12; tries++){
+    const u=rnd(), v=rnd(), h=heightAt(u,v);
+    if(h<P.water+0.03 || h>P.snow-0.04) continue;
+    if(slopeAt(u,v)>P.treeSlope*0.5) continue;
+    const forest=clump(u*6,v*6)*0.5+0.5;
+    if(rnd()>sm(forest,0.35,0.7)) continue;
+    const hrel=(h-P.water)/Math.max(0.05,P.snow-P.water);
+    const isPine=rnd()<sm(hrel,0.15,0.55);
+    const sc=S*(isPine?2.0+rnd()*1.6:1.7+rnd()*1.3)*(1-0.35*hrel);
+    const sh=0.8+rnd()*0.35; col.setRGB(sh,sh*(0.95+rnd()*0.1),sh*(0.9+rnd()*0.15));
+    put(pick((isPine?species.pine:species.broad).vegs),u,v,h,sc,0.9+rnd()*0.25,0.06,col,0.02);
+    forestMap[Math.round(v*(N-1))*N+Math.round(u*(N-1))]+=sc*0.5;
+    counts.trees++;
+  }
+  blur(forestMap,N); blur(forestMap,N);
+  for(let i=0;i<forestMap.length;i++) forestMap[i]=Math.min(1,forestMap[i]*1.6);
+
+  // Struiken: bosranden en weides
+  for(let tries=0; counts.bushes<P.bushes && tries<P.bushes*15; tries++){
+    const u=rnd(), v=rnd(), h=heightAt(u,v);
+    if(h<P.water+0.02 || h>P.snow-0.02 || slopeAt(u,v)>0.3) continue;
+    const f=mapAt(forestMap,u,v), edge=f>0.05&&f<0.6?1:0.25;
+    if(rnd()>edge) continue;
+    const sh=0.8+rnd()*0.35; col.setRGB(sh,sh,sh*0.95);
+    put(pick(species.bush.vegs),u,v,h,S*(0.35+rnd()*0.45),0.8+rnd()*0.4,0.15,col,0.05);
+    counts.bushes++;
+  }
+
+  // Varens: in en rond het bos, in de schaduw
+  if(species.fern.vegs.length) for(let tries=0; counts.ferns<P.ferns && tries<P.ferns*20; tries++){
+    const u=rnd(), v=rnd(), h=heightAt(u,v);
+    if(h<P.water+0.02 || h>P.snow-0.08 || slopeAt(u,v)>0.28) continue;
+    if(rnd()>mapAt(forestMap,u,v)*1.3+0.03) continue;
+    const sh=0.75+rnd()*0.35; col.setRGB(sh,sh,sh*0.9);
+    put(pick(species.fern.vegs),u,v,h,S*(0.14+rnd()*0.14),0.8+rnd()*0.4,0.25,col,0.02);
+    counts.ferns++;
+  }
+
+  // Bloemen: in plekken per kleur, op open weides
+  const flowerColors=[[0.95,0.95,0.92],[0.95,0.8,0.15],[0.55,0.35,0.85],[0.85,0.2,0.18],[0.95,0.6,0.75],[0.3,0.45,0.95]];
+  for(let tries=0; counts.flowers<P.flowers && tries<P.flowers*25; tries++){
+    const u=rnd(), v=rnd(), h=heightAt(u,v);
+    if(h<P.water+0.025 || h>P.snow-0.03 || slopeAt(u,v)>0.16) continue;
+    if(mapAt(forestMap,u,v)>0.25 || mapAt(depositMap,u,v)>0.5) continue;
+    const pn=patch(u*14,v*14);
+    if(rnd()>sm(pn,0.1,0.5)) continue;
+    const ci=Math.floor((patch(u*5+50,v*5)*0.5+0.5)*flowerColors.length)%flowerColors.length, fc=flowerColors[ci], k=0.85+rnd()*0.3;
+    col.setRGB(fc[0]*k,fc[1]*k,fc[2]*k);
+    put(flowerVeg,u,v,h,S*(0.05+rnd()*0.05),1,0.3,col,0); flowerVeg.colorIdx.push(ci);
+    counts.flowers++;
+  }
+
+  // Gras: overal waar de grond groen is, dichter op weides, ijler in het bos
+  const want=P.grass*1000;
+  for(let tries=0; counts.grass<want && tries<want*8; tries++){
+    const u=rnd(), v=rnd(), h=heightAt(u,v);
+    if(h<P.water+0.018 || h>P.snow+0.01) continue;
+    const sl=slopeAt(u,v); if(sl>0.24) continue;
+    const f=mapAt(forestMap,u,v), dep=mapAt(depositMap,u,v);
+    if(rnd()>(1-sm(sl,0.12,0.24))*(1-0.75*f)*(1-0.7*sm(dep,0.4,0.9))) continue;
+    const ln=clump(u*3+20,v*3)*0.5+0.5, alp=sm(h,P.snow-0.16,P.snow-0.02), d=rnd()*0.15;
+    col.setRGB(0.17+0.15*ln+d, 0.27+0.08*ln+d*0.8, 0.07+0.06*ln);
+    col.lerp(new THREE.Color(0.38,0.35,0.22),alp*0.7);
+    put(grassVeg,u,v,h,S*(0.08+rnd()*0.08),0.9+rnd()*0.7,0.2,col,0.01);
+    counts.grass++;
+  }
+
+  // Keien: op hellingen en in sediment
+  for(let tries=0; counts.rocks<P.rocks && tries<P.rocks*20; tries++){
+    const u=rnd()*0.98+0.01, v=rnd()*0.98+0.01, h=heightAt(u,v);
+    if(h<P.water-0.01) continue;
+    const sl=slopeAt(u,v), dep=mapAt(depositMap,u,v);
+    const w=Math.max(sm(sl,0.06,0.2)*(1-sm(sl,0.35,0.5)),dep*0.8);
+    if(rnd()>w) continue;
+    const sc=(0.06+Math.pow(rnd(),4)*0.55)*S;
+    p.set((u-0.5)*SIZE,h*P.height-sc*0.15,(v-0.5)*SIZE);
+    q.setFromEuler(e.set(rnd()*0.4,rnd()*Math.PI*2,rnd()*0.4));
+    s.set(sc*(0.8+rnd()*0.6),sc*(0.5+rnd()*0.4),sc*(0.8+rnd()*0.6));
+    const sh=0.75+rnd()*0.45; col.setRGB(sh,sh*0.97,sh*0.94);
+    m.compose(p,q,s); boulderVeg.add(m,col);
+    counts.rocks++;
+  }
+
+  for(const v of allVegs()) v.build();
+  vegDirty=true;
+  return counts;
+}
+
+function cavityMap(h,N){
+  const c=new Float32Array(N*N);
+  for(let y=1;y<N-1;y++)for(let x=1;x<N-1;x++){const i=y*N+x; c[i]=((h[i-1]+h[i+1]+h[i-N]+h[i+N])*0.25-h[i])*N*2.5;}
+  blur(c,N); blur(c,N); blur(c,N);
+  for(let i=0;i<c.length;i++) c[i]=Math.min(1,Math.max(0,c[i]));
+  return c;
+}
+function blur(m,N){const o=new Float32Array(m.length);for(let y=1;y<N-1;y++)for(let x=1;x<N-1;x++){const i=y*N+x;o[i]=(m[i]*4+m[i-1]+m[i+1]+m[i-N]+m[i+N])/8;}m.set(o);}
+
+// ================= Opbouw =================
+let lastCav=null;
+let lastTerrainKey='', lastErosionMs=0, lastCounts=null, vegDirty=true, lodMul=1;
+function computeTerrain(){
+  N=P.res;
+  heights=generateHeightmap(P);
+  erodeMap=new Float32Array(N*N); depositMap=new Float32Array(N*N);
+  const t0=performance.now();
+  hydraulicErosion(heights,N,P,erodeMap,depositMap);
+  thermalErosion(heights,N,P.thermal);
+  lastErosionMs=performance.now()-t0;
+  for(const m of [erodeMap,depositMap]){
+    blur(m,N); blur(m,N);
+    let mx=0; for(const v of m) if(v>mx) mx=v;
+    const sorted=Float32Array.from(m).sort(), p97=sorted[Math.floor(sorted.length*0.97)]||mx;
+    const k=p97>0?1/p97:0; for(let i=0;i<m.length;i++) m[i]=Math.min(1,Math.sqrt(m[i]*k));
+  }
+}
+
+function build(){
+  P=readParams();
+  const key=['seed','scale','octaves','persistence','ridge','falloff','drops','erodeRate','capacity','thermal','res'].map(k=>P[k]).join('|');
+  if(key!==lastTerrainKey){computeTerrain(); lastTerrainKey=key;}
+
+  const geo=new THREE.PlaneGeometry(SIZE,SIZE,N-1,N-1); geo.rotateX(-Math.PI/2);
+  const pos=geo.attributes.position;
+  for(let i=0;i<pos.count;i++) pos.setY(i,heights[i]*P.height);
+  geo.computeVertexNormals();
+  lastCounts=placeVegetation();
+  const cav=cavityMap(heights,N), terr=new Float32Array(pos.count*4); lastCav=cav;
+  for(let i=0;i<pos.count;i++){terr[i*4]=heights[i]; terr[i*4+1]=erodeMap[i]; terr[i*4+2]=depositMap[i]; terr[i*4+3]=cav[i];}
+  geo.setAttribute('aTerr',new THREE.BufferAttribute(terr,4));
+  geo.setAttribute('aForest',new THREE.BufferAttribute(forestMap,1));
+  terrU.uWater.value=P.water; terrU.uSnow.value=P.snow; terrU.uBump.value=P.bump;
+  if(terrain){terrain.geometry.dispose(); scene.remove(terrain);}
+  terrain=new THREE.Mesh(geo,terrainMat); terrain.castShadow=terrain.receiveShadow=true; scene.add(terrain);
+  terrainMat.wireframe=P.wire;
+
+  if(!water){water=new THREE.Mesh(new THREE.PlaneGeometry(SIZE*40,SIZE*40).rotateX(-Math.PI/2),waterMat); water.receiveShadow=true; scene.add(water);}
+  water.position.y=P.water*P.height+0.05; water.visible=P.water>0.001;
+
+  // vaste camera blijft staan, maar mag niet onder de grond verdwijnen
+  const gy=Math.max(groundY(camera.position.x,camera.position.z),water.visible?water.position.y:0);
+  if(camera.position.y<gy+0.15) camera.position.y=gy+0.15;
+
+  updateSun(P);
+}
+
+// ================= Camerastandpunten =================
+function worldAt(u,v,lift=0){ return new THREE.Vector3((u-0.5)*SIZE,heightAt(u,v)*P.height+lift,(v-0.5)*SIZE); }
+function peakPoint(){ let bi=0; for(let i=1;i<heights.length;i++) if(heights[i]>heights[bi]) bi=i; return worldAt((bi%N)/(N-1),((bi/N)|0)/(N-1)); }
+function findSpot(pred,seed){
+  const rnd=mulberry32(seed+P.seed*3);
+  let best=null;
+  for(let t=0;t<6000;t++){ const u=0.05+rnd()*0.9, v=0.05+rnd()*0.9, h=heightAt(u,v); if(pred(u,v,h)){ best={u,v}; break; } }
+  return best;
+}
+let savedCam=null;
+function setCam(pos,target,fov=45){
+  camera.position.copy(pos); controls.target.copy(target); camera.fov=fov; camera.updateProjectionMatrix(); controls.update(); vegDirty=true; updateShadowFrustum();
+}
+const camPresets={
+  overview(){ setCam(new THREE.Vector3(105,70,125),new THREE.Vector3(0,8,0),45); },
+  shore(){
+    const pk=peakPoint();
+    const sp=findSpot((u,v,h)=>h>P.water+0.002&&h<P.water+0.015&&worldAt(u,v).distanceTo(pk)>40&&worldAt(u,v).distanceTo(pk)<95,1);
+    if(!sp) return camPresets.overview();
+    // camera net boven het water, een stukje uit de kust, kijkend naar de berg
+    const shore=worldAt(sp.u,sp.v), wl=P.water*P.height;
+    let out=shore.clone().sub(pk).setY(0).normalize(), bestWet=-1;
+    for(let a=0;a<16;a++){ // zoek de richting met het meeste open water
+      const d=new THREE.Vector3(Math.cos(a/16*Math.PI*2),0,Math.sin(a/16*Math.PI*2)); let wet=0;
+      for(let r=2;r<=20;r+=2){ const q=shore.clone().addScaledVector(d,r); if(groundY(q.x,q.z)<wl-0.05) wet++; }
+      if(wet>bestWet){bestWet=wet; out=d;}
+    }
+    const pos=shore.clone().addScaledVector(out,6); pos.y=wl+0.45;
+    const look=shore.clone().addScaledVector(out,-40); look.y=Math.max(wl+1,groundY(look.x,look.z)*0.8);
+    setCam(pos,look,50);
+  },
+  meadow(){
+    const pk=peakPoint();
+    const sp=findSpot((u,v,h)=>h>P.water+0.05&&h<P.snow-0.2&&slopeAt(u,v)<0.08&&mapAt(forestMap,u,v)<0.15&&worldAt(u,v).distanceTo(pk)>30&&worldAt(u,v).distanceTo(pk)<85,2);
+    if(!sp) return camPresets.overview();
+    setCam(worldAt(sp.u,sp.v,0.22),pk.clone().setY(pk.y*0.8),55);
+  },
+  forest(){
+    const pk=peakPoint();
+    const sp=findSpot((u,v,h)=>{const f=mapAt(forestMap,u,v); return f>0.15&&f<0.45&&slopeAt(u,v)<0.12&&h>P.water+0.04&&worldAt(u,v).distanceTo(pk)>25;},3);
+    if(!sp) return camPresets.overview();
+    setCam(worldAt(sp.u,sp.v,0.2),pk.clone().setY(pk.y*0.7),55);
+  },
+  ridge(){
+    const pk=peakPoint();
+    const sp=findSpot((u,v,h)=>h>0.55&&h<0.82&&slopeAt(u,v)<0.25&&worldAt(u,v).distanceTo(pk)>15,4);
+    if(!sp) return camPresets.overview();
+    // kijk bergafwaarts, over het landschap heen
+    const e=2/(N-1), gx=heightAt(sp.u+e,sp.v)-heightAt(sp.u-e,sp.v), gz=heightAt(sp.u,sp.v+e)-heightAt(sp.u,sp.v-e);
+    const down=new THREE.Vector3(-gx,0,-gz); if(down.lengthSq()<1e-10) down.set(-sp.u+0.5,0,-sp.v+0.5); down.normalize();
+    const pos=worldAt(sp.u,sp.v,0.8);
+    const target=pos.clone().addScaledVector(down,60); target.y=Math.max(P.water*P.height,pos.y*0.45);
+    setCam(pos,target,50);
+  },
+  saved(){ if(savedCam) setCam(savedCam.p.clone(),savedCam.t.clone(),savedCam.fov); }
+};
+try{ const s=JSON.parse(localStorage.getItem('tf_cam')||'null'); if(s) savedCam={p:new THREE.Vector3(...s.p),t:new THREE.Vector3(...s.t),fov:s.fov}; }catch(e){}
+document.querySelectorAll('#camBar [data-cam]').forEach(b=>b.onclick=()=>{camPresets[b.dataset.cam]();
+  document.querySelectorAll('#camBar [data-cam]').forEach(x=>x.classList.toggle('active',x===b));});
+document.getElementById('camSave').onclick=()=>{
+  savedCam={p:camera.position.clone(),t:controls.target.clone(),fov:camera.fov};
+  try{ localStorage.setItem('tf_cam',JSON.stringify({p:savedCam.p.toArray(),t:savedCam.t.toArray(),fov:savedCam.fov})); }catch(e){}
+  setStatus('Standpunt opgeslagen'); setTimeout(()=>setStatus(''),1500);
+};
+
+// ================= Foto =================
+document.getElementById('photo').onclick=()=>{
+  const w=view.clientWidth, h=view.clientHeight, k=Math.min(4,3840/w), pr=renderer.getPixelRatio();
+  setStatus('Foto renderen…');
+  requestAnimationFrame(()=>{
+    lodMul=2.5; updateVeg(true);                   // meer detail voor de foto
+    renderer.setPixelRatio(1); renderer.setSize(Math.round(w*k),Math.round(h*k),false);
+    renderer.render(scene,camera);
+    const url=renderer.domElement.toDataURL('image/png');
+    renderer.setPixelRatio(pr); renderer.setSize(w,h); lodMul=1; updateVeg(true);
+    const a=document.createElement('a'); a.download=`landschap_${P.seed}_${Math.round(w*k)}x${Math.round(h*k)}.png`; a.href=url; a.click();
+    setStatus('');
+  });
+};
+
+// ================= Blender-export en render =================
+const ASSET_FILE='vegetation_v1.glb';
+function b64(arr){ const u8=new Uint8Array(arr.buffer,arr.byteOffset,arr.byteLength); let s=''; for(let i=0;i<u8.length;i+=0x8000) s+=String.fromCharCode.apply(null,u8.subarray(i,i+0x8000)); return btoa(s); }
+// three.js-matrices -> [positie, quaternion, schaal] in Blender-assen (Z omhoog)
+function packInstances(M, indices){
+  const m=new THREE.Matrix4(), p=new THREE.Vector3(), q=new THREE.Quaternion(), s=new THREE.Vector3();
+  const out=new Float32Array(indices.length*10);
+  indices.forEach((i,k)=>{ m.fromArray(M,i*16); m.decompose(p,q,s);
+    out.set([p.x,-p.z,p.y, q.w,q.x,-q.z,q.y, s.x,s.z,s.y],k*10); });
+  return out;
+}
+const range=(n)=>Array.from({length:n},(_,i)=>i);
+
+function sceneMasks(){
+  const nrm=terrain.geometry.attributes.normal, sm=THREE.MathUtils.smoothstep, n=N*N;
+  const k=['m_rock','m_snow','m_sand','m_sed','m_forest','m_cav','m_wet','m_alp','grass_d'], M={};
+  for(const x of k) M[x]=new Float32Array(n);
+  for(let i=0;i<n;i++){
+    const h=heights[i], sl=1-nrm.getY(i), ero=erodeMap[i], dep=depositMap[i], f=forestMap[i];
+    const rock=sm(sl+ero*0.08,0.24,0.40);
+    M.m_rock[i]=rock;
+    M.m_snow[i]=sm(h,P.snow,P.snow+0.05)*(1-sm(sl,0.30,0.5));
+    M.m_sand[i]=1-sm(h,P.water+0.004,P.water+0.02);
+    M.m_sed[i]=sm(dep,0.35,0.85)*(1-rock)*0.85;
+    M.m_forest[i]=f*(1-rock);
+    M.m_cav[i]=lastCav?lastCav[i]:0;
+    M.m_wet[i]=sm(h,P.water+0.012,P.water)*(h<P.water?0.3:1);
+    M.m_alp[i]=sm(h,P.snow-0.16,P.snow-0.02);
+    M.grass_d[i]=(h>P.water+0.018&&h<P.snow+0.01?1:0)*(1-sm(sl,0.12,0.24))*(1-0.6*f)*(1-0.7*sm(dep,0.4,0.9));
+  }
+  const out={}; for(const x in M) out[x]=b64(M[x]); return out;
+}
+
+function buildSceneJSON(width,samples){
+  const inst={};
+  for(const v of [...species.pine.vegs,...species.broad.vegs,...species.bush.vegs,...species.fern.vegs,boulderVeg]){
+    if(!v.key||!v.Mf||!v.n) continue;
+    inst[v.key]=b64(packInstances(v.Mf,range(v.n)));
+  }
+  const byColor={};
+  flowerVeg.colorIdx.forEach((c,i)=>{(byColor[c]=byColor[c]||[]).push(i);});
+  for(const c in byColor) inst[`flower_${c}`]=b64(packInstances(flowerVeg.Mf,byColor[c]));
+  const aspect=view.clientWidth/view.clientHeight;
+  return {
+    version:1, size:SIZE, n:N, heightScale:P.height, heights:b64(heights), masks:sceneMasks(), treeSize:P.treeSize,
+    water:{enabled:P.water>0.001, level:P.water*P.height+0.05},
+    sun:{dir:sunDir.toArray(), elev:P.elev, azim:P.azim}, haze:P.haze,
+    camera:{pos:camera.position.toArray(), target:controls.target.toArray(), fov:camera.fov},
+    render:{width, height:Math.round(width/aspect), samples, saveBlend:true},
+    grass:{density:parseFloat(document.getElementById('bgrass').value), radius:Math.max(25,P.lod*0.9), scale:0.12*P.treeSize},
+    assets:{vegetation:species.pine.vegs[0]?.exportParts?`cache/${ASSET_FILE}`:null},
+    instances:inst,
+  };
+}
+
+async function ensureAssets(log){
+  if(!species.pine.vegs[0]?.exportParts) return;               // ez-tree niet geladen: alleen procedurele planten
+  const head=await fetch(`cache/${ASSET_FILE}`,{method:'HEAD'});
+  if(head.ok) return;
+  log('Boommodellen exporteren naar Blender (eenmalig)…');
+  const root=new THREE.Scene();
+  for(const v of [...species.pine.vegs,...species.broad.vegs,...species.bush.vegs]){
+    const g=new THREE.Group(); g.name=v.key;
+    for(const p of v.exportParts){ const m=new THREE.Mesh(p.geo,p.mat); m.name=p.name; g.add(m); }
+    root.add(g);
+  }
+  const glb=await new GLTFExporter().parseAsync(root,{binary:true});
+  const r=await fetch(`api/upload?name=${ASSET_FILE}`,{method:'POST',body:glb});
+  if(!r.ok) throw new Error('Upload van boommodellen mislukt');
+}
+
+const rb={box:document.getElementById('renderBox'),stage:document.getElementById('rbStage'),fill:document.getElementById('rbFill'),
+  img:document.getElementById('rbImg'),actions:document.getElementById('rbActions'),dl:document.getElementById('rbDownload')};
+let currentJob=null;
+document.getElementById('rbClose').onclick=()=>{rb.box.style.display='none';};
+document.getElementById('rbOpen').onclick=()=>{ if(currentJob) fetch(`api/open?id=${currentJob}`); };
+
+async function checkBridge(){
+  const el=document.getElementById('bridgeInfo');
+  try{
+    const c=await (await fetch('api/config')).json();
+    el.textContent=c.ok?`Blender gevonden: ${c.blender}`:'Blender niet gevonden. Installeer Blender en herstart start.bat.';
+    return c;
+  }catch(e){ el.textContent='Geen verbinding met de brug. Start Terrain Forge met start.bat.'; return null; }
+}
+
+document.getElementById('blenderRender').onclick=async()=>{
+  rb.box.style.display='block'; rb.img.style.display='none'; rb.actions.style.display='none'; rb.fill.style.width='0';
+  const log=(t)=>{rb.stage.textContent=t;};
+  try{
+    const c=await checkBridge();
+    if(!c) return log('Geen verbinding met de brug.\nStart Terrain Forge via start.bat (in de projectmap) en open http://127.0.0.1:8765/');
+    if(!c.ok) return log('Blender is niet gevonden op deze computer.\nInstalleer Blender, of zet het pad naar blender.exe in bridge/config.json:\n{ "blenderPath": "C:\\\\...\\\\blender.exe" }');
+    await ensureAssets(log);
+    log('Scène versturen…');
+    const [w,s]=document.getElementById('rq').value.split(',').map(Number);
+    const res=await (await fetch('api/render',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(buildSceneJSON(w,s))})).json();
+    if(res.error) return log('Fout: '+res.error);
+    currentJob=res.id; pollJob(res.id);
+  }catch(e){ log('Fout: '+e.message); }
+};
+
+async function pollJob(id){
+  const t0=performance.now();
+  const tick=async()=>{
+    let s; try{ s=await (await fetch(`api/status?id=${id}`)).json(); }catch(e){ return setTimeout(tick,2000); }
+    const secs=Math.round((performance.now()-t0)/1000);
+    let pct=s.pct||0, line=s.stage||'Blender starten…';
+    if(s.samples){ pct=70+30*s.sample/s.samples; line+=` · sample ${s.sample}/${s.samples}`; }
+    rb.fill.style.width=`${Math.min(100,pct)}%`;
+    if(s.done){
+      rb.stage.textContent=`Klaar in ${secs} s`;
+      rb.fill.style.width='100%';
+      const url=`renders/${id}/result.png?t=${Date.now()}`;
+      rb.img.src=url; rb.img.style.display='block';
+      rb.dl.href=url; rb.dl.download=`landschap_${id}.png`; rb.actions.style.display='flex';
+      return;
+    }
+    if(s.error){ rb.stage.textContent='Render mislukt:\n'+s.error; return; }
+    rb.stage.textContent=`${line}  (${secs} s)`;
+    setTimeout(tick,1500);
+  };
+  tick();
+}
+checkBridge();
+
+// ================= UI =================
+const ids=['seed','scale','octaves','persistence','ridge','height','falloff','drops','erodeRate','capacity','thermal','trees','bushes','ferns','flowers','grass','treeSize','treeSlope','rocks','lod','bump','water','snow','elev','azim','haze','res','bgrass'];
+function readParams(){
+  const R={}; for(const id of ids){R[id]=parseFloat(document.getElementById(id).value); document.getElementById('v-'+id).textContent=R[id];}
+  R.wire=document.getElementById('wire').checked; return R;
+}
+const busy=document.getElementById('busy'); let timer=0;
+function schedule(){
+  readParams(); clearTimeout(timer); busy.style.display='block';
+  timer=setTimeout(()=>{build(); busy.style.display='none';},120);
+}
+for(const id of ids) document.getElementById(id).addEventListener('input',schedule);
+document.getElementById('lod').addEventListener('input',()=>{vegDirty=true;});
+document.getElementById('wire').addEventListener('change',schedule);
+document.getElementById('random').onclick=()=>{document.getElementById('seed').value=1+Math.floor(Math.random()*9998); schedule();};
+document.getElementById('export').onclick=()=>{
+  const c=document.createElement('canvas'); c.width=c.height=N;
+  const ctx=c.getContext('2d'), img=ctx.createImageData(N,N);
+  for(let i=0;i<N*N;i++){const g=Math.round(Math.min(1,Math.max(0,heights[i]))*255); img.data.set([g,g,g,255],i*4);}
+  ctx.putImageData(img,0,0);
+  const a=document.createElement('a'); a.download=`heightmap_${P.seed}.png`; a.href=c.toDataURL(); a.click();
+};
+
+// ================= Render-lus =================
+const lastCamPos=new THREE.Vector3(1e9,0,0); let lastVegUpdate=0;
+function updateVeg(force){
+  const lod=(P?P.lod:40)*lodMul;
+  grassU.uFade.value=0.6*lod;
+  for(const v of allVegs()) v.update(camera.position,lod);
+  lastCamPos.copy(camera.position); vegDirty=false;
+}
+function resize(){const w=view.clientWidth,h=view.clientHeight; renderer.setSize(w,h); camera.aspect=w/h; camera.updateProjectionMatrix();}
+addEventListener('resize',resize); resize();
+build();
+
+let frames=0, fpsT=performance.now(), fps=0;
+const statsEl=document.getElementById('stats');
+renderer.setAnimationLoop((t)=>{
+  waterTime.value=t/1000;
+  controls.update();
+  if((vegDirty||camera.position.distanceTo(lastCamPos)>0.5) && t-lastVegUpdate>100){ updateVeg(); updateShadowFrustum(); lastVegUpdate=t; }
+  renderer.render(scene,camera);
+  frames++;
+  if(t-fpsT>500){
+    fps=frames*1000/(t-fpsT); frames=0; fpsT=t;
+    const c=lastCounts||{}, f=(x)=>(x||0).toLocaleString('nl-NL');
+    statsEl.textContent=`${N}×${N} · ${fps.toFixed(0)} fps · ${(renderer.info.render.triangles/1e6).toFixed(1)}M driehoeken · ${f(c.trees)} bomen · ${f(c.bushes)} struiken · ${f(c.ferns)} varens · ${f(c.flowers)} bloemen · ${f(c.grass)} grasplukjes`;
+  }
+});
+
+// Assets op de achtergrond laden; bij een fout blijven de low-poly versies staan
+(async()=>{
+  try{ await loadTrees(); }catch(e){ console.error('ez-tree laden mislukt',e); }
+  try{ await loadFerns(); }catch(e){ console.error('Varens laden mislukt',e); }
+  setStatus(''); build();
+})();
+</script>
+</body>
+</html>

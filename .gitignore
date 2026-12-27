@@ -1,0 +1,9 @@
+# Gedownloade Poly Haven-assets en geëxporteerde vegetatie (groot, wordt opnieuw opgehaald)
+cache/
+# Renders en .blend-bestanden per job
+renders/
+*.blend
+*.blend1
+# Lokale instellingen (bv. Blender-pad)
+bridge/config.json
+*.part
