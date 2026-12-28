@@ -2,16 +2,31 @@
 <html lang="nl">
 <head>
 <meta charset="UTF-8">
-<title>Terrain Forge – v0.5</title>
+<title>Terrain Forge – v0.6</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   :root { --bg:#14161a; --panel:#1d2026; --line:#2c3038; --text:#d8dce3; --muted:#8a919c; --accent:#5aa9e6; }
   * { box-sizing:border-box; }
   html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.4 system-ui,Segoe UI,sans-serif; overflow:hidden; }
   #app { display:flex; height:100%; }
-  #view { flex:1; position:relative; }
+  #view { flex:1; position:relative; min-width:0; overflow:hidden; }
   #view canvas { display:block; }
-  #panel { width:300px; background:var(--panel); border-left:1px solid var(--line); padding:14px; overflow-y:auto; }
+  #panel { width:320px; flex:none; background:var(--panel); border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  .p-head { padding:14px 14px 0; border-bottom:1px solid var(--line); }
+  .p-body { flex:1; overflow-y:auto; padding:0 14px 14px; scrollbar-width:thin; }
+  .p-foot { padding:10px 14px 14px; border-top:1px solid var(--line); background:#191c21; box-shadow:0 -6px 16px #0004; }
+  .p-foot .grid { margin-top:0; }
+  .p-foot .row { margin-top:8px; }
+  .p-foot #photo { flex:0 0 auto; }
+  button.big { padding:10px; font-size:14px; }
+  section > h2:first-child { border-top:0; padding-top:4px; margin-top:14px; }
+  details { margin-top:12px; border:1px solid var(--line); border-radius:8px; padding:0 10px; background:#1a1d22; }
+  details[open] { padding-bottom:10px; }
+  summary { cursor:pointer; padding:8px 0; color:var(--muted); font-size:12px; list-style:none; user-select:none; }
+  summary::-webkit-details-marker { display:none; }
+  summary::before { content:'▸'; display:inline-block; width:14px; transition:transform .15s; }
+  details[open] > summary::before { transform:rotate(90deg); }
+  summary:hover { color:var(--text); }
   h1 { font-size:15px; margin:0 0 2px; }
   .sub { color:var(--muted); margin-bottom:6px; }
   h2 { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:16px 0 6px; border-top:1px solid var(--line); padding-top:12px; }
@@ -40,9 +55,10 @@
   select { width:100%; background:#2a2f38; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px; font:inherit; margin-top:3px; }
   .chk { display:flex; align-items:center; gap:6px; margin-top:8px; }
   .chk label { margin:0; }
-  .tabs { display:flex; gap:0; margin:10px 0 4px; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
-  .tabs button { border:0; border-radius:0; padding:8px; background:#23272e; }
-  .tabs button.active { background:var(--accent); color:#0b1520; font-weight:600; }
+  .tabs { display:flex; gap:2px; margin:12px -14px 0; padding:0 10px; }
+  .tabs button { border:0; border-radius:6px 6px 0 0; padding:8px 4px; background:transparent; color:var(--muted); border-bottom:2px solid transparent; font-size:12px; }
+  .tabs button:hover { color:var(--text); border-color:transparent; border-bottom-color:#fff3; }
+  .tabs button.active { color:var(--text); border-bottom-color:var(--accent); font-weight:600; }
   .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:6px; }
   .grid.g2 { grid-template-columns:repeat(2,1fr); }
   .grid.g4 { grid-template-columns:repeat(4,1fr); }
@@ -66,9 +82,6 @@
       <button data-cam="ridge">Bergkam</button>
       <button data-cam="saved" id="camSaved" title="Je eigen opgeslagen standpunt">Mijn standpunt</button>
       <button id="camSave" title="Huidig standpunt opslaan">Opslaan</button>
-      <div class="sep"></div>
-      <button id="photo" title="Snelle foto van de viewport (browser), 4K PNG">Snelle foto</button>
-      <button id="blenderRender" class="primary" title="Stuur de scène naar Blender en render fotorealistisch met Cycles">Render in Blender</button>
     </div>
     <div id="renderBox">
       <div class="rb-head"><b>Blender-render</b><button id="rbClose" title="Sluiten">✕</button></div>
@@ -82,13 +95,21 @@
     </div>
   </div>
   <div id="panel">
-    <h1>Terrain Forge</h1>
-    <div class="sub">v0.5 · hoog detail · raytracing in Blender</div>
-    <div class="tabs"><button data-tab="simple">Simpel</button><button data-tab="adv">Geavanceerd</button></div>
+    <div class="p-head">
+      <h1>Terrain Forge</h1>
+      <div class="sub">v0.6 · raytracing in Blender</div>
+      <div class="tabs" role="tablist">
+        <button data-tab="land" title="Vorm van het landschap, water en sneeuw">Landschap</button>
+        <button data-tab="nature" title="Bomen, planten, gras en bodembedekking">Natuur</button>
+        <button data-tab="light" title="Zon, nevel en wolken">Licht</button>
+        <button data-tab="render" title="Kwaliteit, apparaat en voorbeeld">Render</button>
+      </div>
+    </div>
 
-    <!-- ================= SIMPEL ================= -->
-    <div id="tab-simple">
-    <h2>Landschap</h2>
+    <div class="p-body">
+    <!-- ================= LANDSCHAP ================= -->
+    <section id="tab-land">
+    <h2>Soort landschap</h2>
     <div class="grid" data-group="land">
       <button data-land="bergen">Bergen</button>
       <button data-land="alpen">Alpen</button>
@@ -101,6 +122,35 @@
     <label>Water <span id="sv-water"></span></label><input data-link="water" type="range">
     <label>Sneeuwgrens <span id="sv-snow"></span></label><input data-link="snow" type="range">
 
+    <details>
+      <summary>Vorm en ruis</summary>
+      <label>Seed <span id="v-seed"></span></label><input id="seed" type="range" min="1" max="9999" step="1" value="1337">
+      <label>Schaal <span id="v-scale"></span></label><input id="scale" type="range" min="0.5" max="8" step="0.1" value="2.5">
+      <label>Octaven <span id="v-octaves"></span></label><input id="octaves" type="range" min="1" max="10" step="1" value="6">
+      <label>Persistentie <span id="v-persistence"></span></label><input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.5">
+      <label>Bergkammen (ridged) <span id="v-ridge"></span></label><input id="ridge" type="range" min="0" max="1" step="0.01" value="0.35">
+      <label>Eiland-afval <span id="v-falloff"></span></label><input id="falloff" type="range" min="0" max="1" step="0.01" value="0.4">
+      <div class="row">
+        <button id="random">Willekeurig</button>
+        <button id="export">Heightmap PNG</button>
+      </div>
+    </details>
+    <details>
+      <summary>Erosie</summary>
+      <label>Hydraulisch (druppels ×1000) <span id="v-drops"></span></label><input id="drops" type="range" min="0" max="300" step="10" value="80">
+      <label>Erosiekracht <span id="v-erodeRate"></span></label><input id="erodeRate" type="range" min="0.05" max="0.8" step="0.01" value="0.3">
+      <label>Sediment-capaciteit <span id="v-capacity"></span></label><input id="capacity" type="range" min="1" max="12" step="0.5" value="4">
+      <label>Thermisch (iteraties) <span id="v-thermal"></span></label><input id="thermal" type="range" min="0" max="40" step="1" value="8">
+    </details>
+    <details>
+      <summary>Grond</summary>
+      <label>Detail-reliëf <span id="v-bump"></span></label><input id="bump" type="range" min="0" max="3" step="0.05" value="1">
+      <div class="hint">In Blender: echte displacement, textuur-overgangen die het reliëf volgen en gesteentelagen op rotswanden.</div>
+    </details>
+    </section>
+
+    <!-- ================= NATUUR ================= -->
+    <section id="tab-nature" class="hidden">
     <h2>Begroeiing</h2>
     <div class="grid" data-group="veg">
       <button data-veg="0.05">Kaal</button>
@@ -111,17 +161,33 @@
       <button data-veg="meadow" title="Veel gras en bloemen, weinig bomen">Weide</button>
     </div>
 
-    <h2>Biome (bodembedekking in Blender)</h2>
+    <h2>Biome · bodembedekking</h2>
     <div class="grid g2" data-group="biome">
-      <button data-biome="gemengd" title="Paardenbloemen, zuring, maagdenpalm, brandnetels, struiken, mos, takken, stronken, stenen">Gemengd</button>
+      <button data-biome="gemengd" title="Paardenbloemen, zuring, maagdenpalm, brandnetels, struiken, mos, takken, stronken, stenen, grind">Gemengd</button>
       <button data-biome="naaldbos" title="Dik mos, takken, jonge dennen, stronken, dood hout, bemoste rotsen">Naaldbos</button>
-      <button data-biome="alpien" title="Veel stenen en puin, mos, kleine bloemen">Alpien</button>
+      <button data-biome="alpien" title="Veel stenen, puin en grind, mos, kleine bloemen">Alpien</button>
       <button data-biome="bloemenveld" title="Bloeiende vlakte met gazania's, ursinia's en struikjes">Bloemenveld</button>
       <button data-biome="geen" title="Alleen bomen, gras en de basisplanten">Geen</button>
     </div>
-    <div class="hint">Echte plantmodellen van Poly Haven (CC0), verspreid op helling, hoogte, bos en weide. Alleen zichtbaar in de Blender-render.</div>
+    <label>Biome-dichtheid (×) <span id="v-biomeDens"></span></label><input id="biomeDens" type="range" min="0" max="3" step="0.1" value="1">
+    <label>Gras in Blender (per m²) <span id="v-bgrass"></span></label><input id="bgrass" type="range" min="0" max="1500" step="25" value="600">
+    <div class="hint">Geometry Nodes-scatter met echte Poly Haven-modellen (CC0): grind op puin en strand, mos en onkruid langs rotsranden, takken op het strand. Alleen zichtbaar in de Blender-render.</div>
 
-    <h2>Licht</h2>
+    <details>
+      <summary>Aantallen en maten</summary>
+      <label>Bomen <span id="v-trees"></span></label><input id="trees" type="range" min="0" max="25000" step="250" value="10000">
+      <label>Struiken <span id="v-bushes"></span></label><input id="bushes" type="range" min="0" max="10000" step="100" value="3000">
+      <label>Varens <span id="v-ferns"></span></label><input id="ferns" type="range" min="0" max="15000" step="100" value="5000">
+      <label>Bloemen <span id="v-flowers"></span></label><input id="flowers" type="range" min="0" max="40000" step="500" value="15000">
+      <label>Keien <span id="v-rocks"></span></label><input id="rocks" type="range" min="0" max="10000" step="100" value="4000">
+      <label>Plantgrootte <span id="v-treeSize"></span></label><input id="treeSize" type="range" min="0.4" max="2.5" step="0.05" value="1">
+      <label>Max. helling bomen <span id="v-treeSlope"></span></label><input id="treeSlope" type="range" min="0.05" max="0.5" step="0.01" value="0.22">
+    </details>
+    </section>
+
+    <!-- ================= LICHT ================= -->
+    <section id="tab-light" class="hidden">
+    <h2>Tijd van de dag</h2>
     <div class="grid g2" data-group="time">
       <button data-time="morning">Ochtend</button>
       <button data-time="noon">Middag</button>
@@ -139,85 +205,74 @@
     </div>
     <label>Bewolking <span id="sv-clouds"></span></label><input data-link="clouds" type="range">
 
-    <h2>Detail in het voorbeeld</h2>
+    <h2>Water</h2>
+    <label>Wind (golven en rimpels) <span id="v-wind"></span></label><input id="wind" type="range" min="0" max="2.5" step="0.05" value="1">
+    <div class="hint">0 = spiegelglad, 1 = lichte bries, 2+ = harde wind. Alleen in de Blender-render.</div>
+
+    <details>
+      <summary>Zon en wolken precies</summary>
+      <label>Zonhoogte <span id="v-elev"></span></label><input id="elev" type="range" min="1" max="80" step="1" value="22">
+      <label>Zonrichting <span id="v-azim"></span></label><input id="azim" type="range" min="0" max="360" step="1" value="210">
+      <label>Wolkensoort (stapel → sluier) <span id="v-cloudType"></span></label><input id="cloudType" type="range" min="0" max="1" step="0.05" value="0">
+    </details>
+    </section>
+
+    <!-- ================= RENDER ================= -->
+    <section id="tab-render" class="hidden">
+    <h2>Apparaat (Blender)</h2>
+    <div class="grid" data-group="dev">
+      <button data-dev="" title="Volgt bridge/config.json, anders CUDA">Standaard</button>
+      <button data-dev="CUDA" title="Minder piekgeheugen op de GPU; stabiel bij zware scènes">CUDA</button>
+      <button data-dev="OPTIX" title="Meestal sneller (RT-cores), vraagt meer GPU-geheugen bij het opbouwen">OptiX</button>
+    </div>
+    <div class="hint" id="devInfo"></div>
+
+    <h2>Voorbeeld in de browser</h2>
     <div class="grid" data-group="vp">
       <button data-vp="eco">Zuinig</button>
       <button data-vp="normal">Normaal</button>
       <button data-vp="high">Hoog</button>
     </div>
-    <div class="hint">Alleen voor dit browservoorbeeld; Zuinig spaart je computer. De Blender-render krijgt altijd volledig detail en álle planten.</div>
+    <div class="hint">Alleen dit voorbeeld; Zuinig spaart je computer. De Blender-render krijgt altijd volledig detail en álle planten.</div>
+    <details>
+      <summary>Voorbeeld fijnregelen</summary>
+      <label>Raster voorbeeld <span id="v-res"></span></label><input id="res" type="range" min="128" max="1024" step="64" value="256">
+      <label>Gras in voorbeeld (plukjes ×1000) <span id="v-grass"></span></label><input id="grass" type="range" min="0" max="300" step="5" value="30">
+      <label>Detailafstand <span id="v-lod"></span></label><input id="lod" type="range" min="10" max="150" step="5" value="25">
+      <label>Planten zichtbaar in voorbeeld (%) <span id="v-vpshow"></span></label><input id="vpshow" type="range" min="5" max="100" step="5" value="25">
+      <div class="chk"><input id="wire" type="checkbox"><label for="wire">Wireframe</label></div>
+      <div class="hint">Voor een Blender-render wordt het terrein altijd op minstens 512×512 berekend.</div>
+    </details>
+    <div class="sub" id="bridgeInfo" style="margin-top:12px;font-size:11px"></div>
+    <div class="sub" style="margin-top:10px;font-size:11px">
+      Bomen &amp; struiken: <a href="https://github.com/dgreenheck/ez-tree" target="_blank" style="color:var(--accent)">ez-tree</a> (MIT) ·
+      Varens, planten en texturen: <a href="https://polyhaven.com" target="_blank" style="color:var(--accent)">Poly Haven</a> (CC0)
     </div>
+    </section>
 
-    <!-- ================= GEAVANCEERD ================= -->
-    <div id="tab-adv" class="hidden">
-    <h2>Terrein</h2>
-    <label>Seed <span id="v-seed"></span></label><input id="seed" type="range" min="1" max="9999" step="1" value="1337">
-    <label>Schaal <span id="v-scale"></span></label><input id="scale" type="range" min="0.5" max="8" step="0.1" value="2.5">
-    <label>Octaven <span id="v-octaves"></span></label><input id="octaves" type="range" min="1" max="10" step="1" value="6">
-    <label>Persistentie <span id="v-persistence"></span></label><input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.5">
-    <label>Bergkammen (ridged) <span id="v-ridge"></span></label><input id="ridge" type="range" min="0" max="1" step="0.01" value="0.35">
-    <label>Hoogte <span id="v-height"></span></label><input id="height" type="range" min="0" max="60" step="1" value="30">
-    <label>Eiland-afval <span id="v-falloff"></span></label><input id="falloff" type="range" min="0" max="1" step="0.01" value="0.4">
-
-    <h2>Erosie</h2>
-    <label>Hydraulisch (druppels ×1000) <span id="v-drops"></span></label><input id="drops" type="range" min="0" max="300" step="10" value="80">
-    <label>Erosiekracht <span id="v-erodeRate"></span></label><input id="erodeRate" type="range" min="0.05" max="0.8" step="0.01" value="0.3">
-    <label>Sediment-capaciteit <span id="v-capacity"></span></label><input id="capacity" type="range" min="1" max="12" step="0.5" value="4">
-    <label>Thermisch (iteraties) <span id="v-thermal"></span></label><input id="thermal" type="range" min="0" max="40" step="1" value="8">
-
-    <h2>Vegetatie</h2>
-    <label>Bomen <span id="v-trees"></span></label><input id="trees" type="range" min="0" max="25000" step="250" value="10000">
-    <label>Struiken <span id="v-bushes"></span></label><input id="bushes" type="range" min="0" max="10000" step="100" value="3000">
-    <label>Varens <span id="v-ferns"></span></label><input id="ferns" type="range" min="0" max="15000" step="100" value="5000">
-    <label>Bloemen <span id="v-flowers"></span></label><input id="flowers" type="range" min="0" max="40000" step="500" value="15000">
-    <label>Gras in voorbeeld (plukjes ×1000) <span id="v-grass"></span></label><input id="grass" type="range" min="0" max="300" step="5" value="30">
-    <label>Plantgrootte <span id="v-treeSize"></span></label><input id="treeSize" type="range" min="0.4" max="2.5" step="0.05" value="1">
-    <label>Max. helling bomen <span id="v-treeSlope"></span></label><input id="treeSlope" type="range" min="0.05" max="0.5" step="0.01" value="0.22">
-    <label>Keien <span id="v-rocks"></span></label><input id="rocks" type="range" min="0" max="10000" step="100" value="4000">
-    <label>Detailafstand <span id="v-lod"></span></label><input id="lod" type="range" min="10" max="150" step="5" value="25">
-    <label>Planten zichtbaar in voorbeeld (%) <span id="v-vpshow"></span></label><input id="vpshow" type="range" min="5" max="100" step="5" value="25">
-    <div class="hint">Alleen het browservoorbeeld. Blender krijgt altijd álle bomen en planten.</div>
-
-    <h2>Grond</h2>
-    <label>Detail-reliëf <span id="v-bump"></span></label><input id="bump" type="range" min="0" max="3" step="0.05" value="1">
-
-    <h2>Water, sneeuw & licht</h2>
-    <label>Waterniveau <span id="v-water"></span></label><input id="water" type="range" min="0" max="0.6" step="0.01" value="0.18">
-    <label>Sneeuwgrens <span id="v-snow"></span></label><input id="snow" type="range" min="0.4" max="1.05" step="0.01" value="0.74">
-    <label>Zonhoogte <span id="v-elev"></span></label><input id="elev" type="range" min="1" max="80" step="1" value="22">
-    <label>Zonrichting <span id="v-azim"></span></label><input id="azim" type="range" min="0" max="360" step="1" value="210">
-    <label>Nevel <span id="v-haze"></span></label><input id="haze" type="range" min="0" max="1" step="0.01" value="0.35">
-    <label>Bewolking <span id="v-clouds"></span></label><input id="clouds" type="range" min="0" max="1" step="0.01" value="0.4">
-    <label>Wolkensoort (stapel → sluier) <span id="v-cloudType"></span></label><input id="cloudType" type="range" min="0" max="1" step="0.05" value="0">
-    <div class="chk"><input id="wire" type="checkbox"><label for="wire">Wireframe</label></div>
-
-    <h2>Blender-render (extra)</h2>
-    <label>Gras-dichtheid in Blender (per m²) <span id="v-bgrass"></span></label><input id="bgrass" type="range" min="0" max="1500" step="25" value="600">
-    <label>Biome-dichtheid (×) <span id="v-biomeDens"></span></label><input id="biomeDens" type="range" min="0" max="3" step="0.1" value="1">
-
-    <h2>Resolutie</h2>
-    <label>Raster voorbeeld <span id="v-res"></span></label><input id="res" type="range" min="128" max="1024" step="64" value="256">
-    <div class="hint">Voor een Blender-render wordt het terrein altijd op minstens 512×512 berekend.</div>
-
-    <div class="row">
-      <button id="random" class="primary">Willekeurig</button>
-      <button id="export">Heightmap PNG</button>
+    <!-- dubbele schuiven (gekoppeld aan de zichtbare versies hierboven): nodig voor de code, niet in beeld -->
+    <div class="hidden">
+      <label>Hoogte <span id="v-height"></span></label><input id="height" type="range" min="0" max="60" step="1" value="30">
+      <label>Waterniveau <span id="v-water"></span></label><input id="water" type="range" min="0" max="0.6" step="0.01" value="0.18">
+      <label>Sneeuwgrens <span id="v-snow"></span></label><input id="snow" type="range" min="0.4" max="1.05" step="0.01" value="0.74">
+      <label>Nevel <span id="v-haze"></span></label><input id="haze" type="range" min="0" max="1" step="0.01" value="0.35">
+      <label>Bewolking <span id="v-clouds"></span></label><input id="clouds" type="range" min="0" max="1" step="0.01" value="0.4">
     </div>
     </div>
 
     <!-- ================= ALTIJD ZICHTBAAR ================= -->
-    <h2>Render-kwaliteit (Blender, raytracing)</h2>
-    <div class="grid g4" data-group="rq">
-      <button data-rq="test">Test</button>
-      <button data-rq="normal">Normaal</button>
-      <button data-rq="high">Hoog</button>
-      <button data-rq="ultra">Ultra</button>
-    </div>
-    <div class="hint" id="rqInfo"></div>
-    <div class="sub" id="bridgeInfo" style="margin-top:6px;font-size:11px"></div>
-    <div class="sub" style="margin-top:14px;font-size:11px">
-      Bomen &amp; struiken: <a href="https://github.com/dgreenheck/ez-tree" target="_blank" style="color:var(--accent)">ez-tree</a> (MIT) ·
-      Varens: <a href="https://polyhaven.com/a/fern_02" target="_blank" style="color:var(--accent)">Poly Haven</a> (CC0)
+    <div class="p-foot">
+      <div class="grid g4" data-group="rq">
+        <button data-rq="test">Test</button>
+        <button data-rq="normal">Normaal</button>
+        <button data-rq="high">Hoog</button>
+        <button data-rq="ultra">Ultra</button>
+      </div>
+      <div class="hint" id="rqInfo"></div>
+      <div class="row">
+        <button id="photo" title="Snelle foto van de viewport (browser), 4K PNG">Snelle foto</button>
+        <button id="blenderRender" class="primary big" title="Stuur de scène naar Blender en render fotorealistisch met Cycles">Render in Blender</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1104,7 +1159,7 @@ const RQ={
   test:  {w:960,  s:32,  grass:30, label:'Test – 960 px, 32 samples. Snelle controle van compositie en licht.'},
   normal:{w:1920, s:128, grass:50, label:'Normaal – Full HD, 128 samples, helder water met raytraced breking.'},
   high:  {w:2560, s:256, grass:70, label:'Hoog – 2560 px, 256 samples, fijn grondreliëf tot op pixelniveau, dicht gras tot 70 m.'},
-  ultra: {w:3840, s:512, grass:90, label:'Ultra – 4K, 512 samples, 4K-texturen, gras tot 90 m. Duurt lang.'},
+  ultra: {w:3840, s:256, grass:80, label:'Ultra – 4K, 256 samples + denoiser, 4K-texturen, gras tot 80 m. Duurt lang.'},
 };
 let renderQ=localStorage.getItem('tf_rq')||'high';
 if(!RQ[renderQ]) renderQ='high';
@@ -1125,9 +1180,9 @@ function buildSceneJSON(qKey){
     version:1, size:SIZE, n:T.N, heightScale:P.height, heights:b64(T.heights), masks:sceneMasks(T), treeSize:P.treeSize,
     clouds:{cover:P.clouds, type:P.cloudType, seed:P.seed%97},
     water:{enabled:P.water>0.001, level:P.water*P.height+0.05},
-    sun:{dir:sunDir.toArray(), elev:P.elev, azim:P.azim}, haze:P.haze,
+    sun:{dir:sunDir.toArray(), elev:P.elev, azim:P.azim}, haze:P.haze, wind:parseFloat(document.getElementById('wind').value),
     camera:{pos:camera.position.toArray(), target:controls.target.toArray(), fov:camera.fov},
-    render:{width, height:Math.round(width/aspect), samples, saveBlend:true},
+    render:{width, height:Math.round(width/aspect), samples, saveBlend:true, device:renderDev||undefined},
     quality:{level:qKey},
     biome:{name:biome, density:biome==='geen'?0:parseFloat(document.getElementById('biomeDens').value)},
     grass:{density:parseFloat(document.getElementById('bgrass').value), radius:Math.max(Q.grass,P.lod*0.9), scale:0.12*P.treeSize},
@@ -1272,6 +1327,9 @@ document.querySelectorAll('[data-biome]').forEach(b=>b.onclick=()=>setBiome(b.da
 setBiome(biome);
 document.getElementById('biomeDens').addEventListener('input',()=>{ document.getElementById('v-biomeDens').textContent=document.getElementById('biomeDens').value; });
 document.getElementById('v-biomeDens').textContent=document.getElementById('biomeDens').value;
+{ const w=document.getElementById('wind'), sv=localStorage.getItem('tf_wind'); if(sv!==null) w.value=sv;
+  const upd=()=>{ document.getElementById('v-wind').textContent=w.value; try{localStorage.setItem('tf_wind',w.value);}catch(e){} };
+  w.addEventListener('input',upd); upd(); }
 const SKY={ clear:{clouds:0,cloudType:0}, cumulus:{clouds:0.42,cloudType:0}, cirrus:{clouds:0.55,cloudType:1}, overcast:{clouds:0.92,cloudType:0.35} };
 document.querySelectorAll('[data-sky]').forEach(b=>b.onclick=()=>{ setVals(SKY[b.dataset.sky]); markActive('sky',b); schedule(); });
 document.querySelectorAll('[data-vp]').forEach(b=>b.onclick=()=>{ vpMode=b.dataset.vp; try{localStorage.setItem('tf_vp',vpMode);}catch(e){}
@@ -1281,14 +1339,22 @@ function setRQ(k){ renderQ=k; try{localStorage.setItem('tf_rq',k);}catch(e){}
   markActive('rq',document.querySelector(`[data-rq="${k}"]`)); document.getElementById('rqInfo').textContent=RQ[k].label; }
 document.querySelectorAll('[data-rq]').forEach(b=>b.onclick=()=>setRQ(b.dataset.rq));
 setRQ(renderQ);
+const TABS=['land','nature','light','render'];
 function setTab(t){
-  document.getElementById('tab-simple').classList.toggle('hidden',t!=='simple');
-  document.getElementById('tab-adv').classList.toggle('hidden',t!=='adv');
+  if(!TABS.includes(t)) t='land';
+  for(const k of TABS) document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);
   document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
   try{localStorage.setItem('tf_tab',t);}catch(e){}
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
-setTab(localStorage.getItem('tf_tab')==='adv'?'adv':'simple');
+setTab(localStorage.getItem('tf_tab'));
+// Render-apparaat: leeg = bridge/config.json (anders CUDA)
+let renderDev=localStorage.getItem('tf_dev')||'';
+const DEV_INFO={'':'Volgt bridge/config.json; zonder instelling CUDA.',CUDA:'CUDA: minder piekgeheugen, stabiel bij zware scènes.',OPTIX:'OptiX: meestal sneller dankzij RT-cores, vraagt meer GPU-geheugen.'};
+function setDev(k){ renderDev=k; try{localStorage.setItem('tf_dev',k);}catch(e){}
+  markActive('dev',document.querySelector(`[data-dev="${k}"]`)); document.getElementById('devInfo').textContent=DEV_INFO[k]||''; }
+document.querySelectorAll('[data-dev]').forEach(b=>b.onclick=()=>setDev(b.dataset.dev));
+setDev(DEV_INFO[renderDev]!==undefined?renderDev:'');
 markActive('veg',document.querySelector('[data-veg="1"]'));
 markActive('sky',document.querySelector('[data-sky="cumulus"]'));
 setVals(VP[vpMode]); document.getElementById('v-vpshow').textContent=document.getElementById('vpshow').value;

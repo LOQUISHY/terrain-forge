@@ -19,7 +19,7 @@ LAYERS = {
     'grass':  ('aerial_grass_rock', 6.0, False, 0.06),
     'forest': ('forest_leaves_02', 1.6, False, 0.05),
     'sed':    ('aerial_rocks_02', 5.0, False, 0.16),
-    'rock':   ('rock_face_03', 6.0, True, 0.45),
+    'rock':   ('rock_face_03', 4.5, True, 0.35),   # kleinere tegel = meer detail; grof reliëf komt uit rock_relief
     'sand':   ('coast_sand_01', 2.0, False, 0.03),
     'snow':   ('snow_field_aerial', 8.0, False, 0.08),
 }
@@ -29,9 +29,19 @@ QUALITY = {
     'test':   {'dicing': 2.5, 'tex': '1k', 'bounces': 6},
     'normal': {'dicing': 1.5, 'tex': '2k', 'bounces': 8},
     'high':   {'dicing': 1.0, 'tex': '2k', 'bounces': 12},
-    'ultra':  {'dicing': 0.7, 'tex': '4k', 'bounces': 16},
+    # Ultra: 1.0 px is bij 4K al fijner dan 0.7 px bij 2560 px; 0.7 px bij 4K liep op 12 GB vol.
+    'ultra':  {'dicing': 1.0, 'tex': '4k', 'bounces': 12},
 }
 Q = dict(QUALITY['high'])
+
+
+def read_config():
+    """Lokale instellingen uit bridge/config.json (bv. {"device": "CUDA"}); leeg als het ontbreekt."""
+    try:
+        with open(os.path.join(ROOT, 'bridge', 'config.json'), encoding='utf-8-sig') as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
 FALLBACK = {'grass': (0.17, 0.25, 0.07, 1), 'forest': (0.11, 0.10, 0.06, 1), 'sed': (0.40, 0.34, 0.25, 1),
             'rock': (0.40, 0.37, 0.33, 1), 'sand': (0.68, 0.60, 0.44, 1), 'snow': (0.92, 0.94, 0.98, 1)}
 
@@ -190,6 +200,58 @@ def build_terrain(S):
     return ob
 
 
+def rock_relief(nt, vec, k, x, y):
+    """Rotsreliëf (werkt in shader- én Geometry Nodes-bomen, dus stenen kunnen het volgen):
+    grove brokken (ruis) + gebroken blokken met bolle bovenkant (Voronoi, platgedrukt -> horizontale platen)
+    + scheuren ertussen. Geeft (hoogte, scheur 0..1)."""
+    crag = N(nt, 'ShaderNodeTexNoise', x, y)
+    crag.inputs['Scale'].default_value = 0.45
+    crag.inputs['Detail'].default_value = 10.0
+    crag.inputs['Roughness'].default_value = 0.62
+    if 'Distortion' in crag.inputs:
+        crag.inputs['Distortion'].default_value = 0.4
+    nt.links.new(vec, crag.inputs['Vector'])
+    h = math_node(nt, 'MULTIPLY_ADD', crag.outputs['Fac'], 0.7 * k, x + 200, y)
+    nt.nodes[-1].inputs[2].default_value = -0.35 * k
+    sq = N(nt, 'ShaderNodeVectorMath', x, y - 250, operation='MULTIPLY')
+    nt.links.new(vec, sq.inputs[0]); sq.inputs[1].default_value = (1.0, 1.0, 3.5)
+    # licht verstoren zodat de blokranden niet kaarsrecht zijn
+    wob = N(nt, 'ShaderNodeTexNoise', x, y - 450)
+    wob.inputs['Scale'].default_value = 1.3; wob.inputs['Detail'].default_value = 3.0
+    nt.links.new(vec, wob.inputs['Vector'])
+    wv = N(nt, 'ShaderNodeVectorMath', x + 150, y - 450, operation='SCALE')
+    nt.links.new(wob.outputs['Color'], wv.inputs[0]); wv.inputs['Scale'].default_value = 0.8
+    sv = N(nt, 'ShaderNodeVectorMath', x + 300, y - 300, operation='ADD')
+    nt.links.new(sq.outputs[0], sv.inputs[0]); nt.links.new(wv.outputs[0], sv.inputs[1])
+    vo = N(nt, 'ShaderNodeTexVoronoi', x + 450, y - 250); vo.feature = 'F1'
+    ve = N(nt, 'ShaderNodeTexVoronoi', x + 450, y - 500); ve.feature = 'DISTANCE_TO_EDGE'
+    for v in (vo, ve):
+        v.inputs['Scale'].default_value = 0.3        # grote blokken; 0.6 gaf 'krokodillenleer'
+        v.inputs['Randomness'].default_value = 1.0
+        nt.links.new(sv.outputs[0], v.inputs['Vector'])
+    # per blok een eigen hoogte (uitstekende platen) + bolle bovenkant
+    blk = math_node(nt, 'MULTIPLY_ADD', vo.outputs['Color'], 0.45 * k, x + 650, y - 200)
+    nt.nodes[-1].inputs[2].default_value = -0.22 * k
+    dome = math_node(nt, 'MULTIPLY_ADD', vo.outputs['Distance'], -0.2 * k, x + 650, y - 330)
+    nt.nodes[-1].inputs[2].default_value = 0.07 * k
+    cr = N(nt, 'ShaderNodeMapRange', x + 650, y - 500); cr.clamp = True
+    cr.inputs['From Min'].default_value = 0.0; cr.inputs['From Max'].default_value = 0.025
+    cr.inputs['To Min'].default_value = 1.0; cr.inputs['To Max'].default_value = 0.0
+    nt.links.new(ve.outputs['Distance'], cr.inputs['Value'])
+    # maar een deel van de blokranden is echt gescheurd (anders een regelmatig netwerk)
+    cm = N(nt, 'ShaderNodeTexNoise', x + 450, y - 700)
+    cm.inputs['Scale'].default_value = 0.7; cm.inputs['Detail'].default_value = 2.0
+    nt.links.new(vec, cm.inputs['Vector'])
+    cmr = N(nt, 'ShaderNodeMapRange', x + 650, y - 700); cmr.clamp = True
+    cmr.inputs['From Min'].default_value = 0.47; cmr.inputs['From Max'].default_value = 0.6
+    nt.links.new(cm.outputs['Fac'], cmr.inputs['Value'])
+    crack = math_node(nt, 'MULTIPLY', cr.outputs['Result'], cmr.outputs['Result'], x + 800, y - 600)
+    h = math_node(nt, 'ADD', h, blk, x + 850, y - 100)
+    h = math_node(nt, 'ADD', h, dome, x + 950, y - 150)
+    h = math_node(nt, 'ADD', h, math_node(nt, 'MULTIPLY', crack, -0.18 * k, x + 850, y - 500), x + 1050, y - 200)
+    return h, crack
+
+
 def terrain_material(H=30.0):
     mat = bpy.data.materials.new('TF_Terrain')
     mat.use_nodes = True
@@ -207,14 +269,31 @@ def terrain_material(H=30.0):
     nt.links.new(bsdf.outputs[0], out.inputs['Surface'])
     tc = N(nt, 'ShaderNodeTexCoord', -2200, 0)
 
+    # Anti-herhaling: grootschalige ruis kiest per plek tussen twee schalen/draaiingen van dezelfde textuur.
+    # Kost alleen extra texture lookups, geen extra geheugen (zelfde afbeelding).
+    anti = N(nt, 'ShaderNodeTexNoise', -2200, 2600)
+    anti.inputs['Scale'].default_value = 0.11
+    anti.inputs['Detail'].default_value = 2.0
+    nt.links.new(tc.outputs['Object'], anti.inputs['Vector'])
+    anti_mr = N(nt, 'ShaderNodeMapRange', -2000, 2600); anti_mr.clamp = True
+    anti_mr.inputs['From Min'].default_value = 0.44; anti_mr.inputs['From Max'].default_value = 0.56
+    nt.links.new(anti.outputs['Fac'], anti_mr.inputs['Value'])
+    anti_f = anti_mr.outputs['Result']
+
     def layer(key, y):
         asset, tile, box, depth = LAYERS[key]
         mp = N(nt, 'ShaderNodeMapping', -2000, y)
         mp.inputs['Scale'].default_value = (1 / tile, 1 / tile, 1 / tile)
         nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
+        # tweede projectie: groter, gedraaid en verschoven
+        mp2 = N(nt, 'ShaderNodeMapping', -2000, y - 300)
+        mp2.inputs['Scale'].default_value = (1 / (tile * 1.85),) * 3
+        mp2.inputs['Rotation'].default_value = (0, 0, 0.61)
+        mp2.inputs['Location'].default_value = (0.37, 0.71, 0)
+        nt.links.new(tc.outputs['Object'], mp2.inputs['Vector'])
         t = ph_tex(asset, Q['tex'])
 
-        def img(path, noncolor, dy):
+        def img(path, noncolor, dy, mapping=mp):
             im = N(nt, 'ShaderNodeTexImage', -1750, y + dy)
             im.image = bpy.data.images.load(path, check_existing=True)
             if noncolor:
@@ -222,19 +301,65 @@ def terrain_material(H=30.0):
             if box:
                 im.projection = 'BOX'
                 im.projection_blend = 0.35
-            nt.links.new(mp.outputs['Vector'], im.inputs['Vector'])
+            nt.links.new(mapping.outputs['Vector'], im.inputs['Vector'])
             return im.outputs['Color']
-        disp = 0.0
+
+        def dual(path, noncolor, dy, kind):
+            a = img(path, noncolor, dy)
+            b = img(path, noncolor, dy - 140, mp2)
+            return mix(nt, kind, anti_f, a, b, x=-1500, y=y + dy)
+        disp, h = 0.0, None
         if 'disp' in t:
+            h = dual(t['disp'], True, -840, 'FLOAT')
             # hoogte rond 0: (disp - 0.5) * diepte
-            disp = math_node(nt, 'MULTIPLY_ADD', img(t['disp'], True, -840), depth, -1500, y - 840)
+            disp = math_node(nt, 'MULTIPLY_ADD', h, depth, -1300, y - 840)
             nt.nodes[-1].inputs[2].default_value = -0.5 * depth
+        col = dual(t['diff'], False, 0, 'RGBA') if 'diff' in t else FALLBACK[key]
+        if key == 'rock' and 'diff' in t:
+            # gesteentelagen: horizontale banden, licht verstoord, op steile rotswanden
+            wv = N(nt, 'ShaderNodeTexWave', -1500, y + 250)
+            wv.wave_type = 'BANDS'
+            wv.bands_direction = 'Z'
+            wv.inputs['Scale'].default_value = 1.6        # fijne lagen (~0.6 eenheid), geen grote ringen
+            wv.inputs['Distortion'].default_value = 9.0
+            wv.inputs['Detail'].default_value = 6.0
+            if 'Detail Roughness' in wv.inputs:
+                wv.inputs['Detail Roughness'].default_value = 0.7
+            nt.links.new(tc.outputs['Object'], wv.inputs['Vector'])
+            # alleen op steile wanden: normaal-Z 0.85 (vlak-ish) -> 0, 0.55 (steil) -> 1
+            geo = N(nt, 'ShaderNodeNewGeometry', -1700, y + 450)
+            sep = N(nt, 'ShaderNodeSeparateXYZ', -1550, y + 450)
+            nt.links.new(geo.outputs['Normal'], sep.inputs[0])
+            steep = N(nt, 'ShaderNodeMapRange', -1400, y + 450); steep.clamp = True
+            steep.inputs['From Min'].default_value = 0.85; steep.inputs['From Max'].default_value = 0.55
+            nt.links.new(sep.outputs['Z'], steep.inputs['Value'])
+            st = N(nt, 'ShaderNodeMapRange', -1300, y + 250)
+            st.inputs['To Min'].default_value = 0.9; st.inputs['To Max'].default_value = 1.05
+            nt.links.new(wv.outputs['Fac'], st.inputs['Value'])
+            amt = mix(nt, 'FLOAT', steep.outputs['Result'], 1.0, st.outputs['Result'], x=-1200, y=y + 350)
+            vs = N(nt, 'ShaderNodeVectorMath', -1100, y + 150, operation='SCALE')
+            put(nt, vs.inputs[0], col)
+            nt.links.new(amt, vs.inputs['Scale'])
+            col = vs.outputs['Vector']
         return {
-            'col': img(t['diff'], False, 0) if 'diff' in t else FALLBACK[key],
-            'rough': img(t['rough'], True, -280) if 'rough' in t else 0.9,
+            'col': col,
+            'rough': dual(t['rough'], True, -280, 'FLOAT') if 'rough' in t else 0.9,
             'nor': img(t['nor'], True, -560) if 'nor' in t else (0.5, 0.5, 1.0, 1.0),
             'disp': disp,
+            'h': h,
         }
+
+    def height_blend(f, h, x, y, k=0.55):
+        """Overgang volgt het reliëf van de textuur (stenen steken door gras/zand) i.p.v. een zachte waas."""
+        if h is None:
+            return f
+        hb = math_node(nt, 'MULTIPLY_ADD', h, k, x, y)
+        nt.nodes[-1].inputs[2].default_value = -0.5 * k
+        s = math_node(nt, 'ADD', f, hb, x + 160, y)
+        mr = N(nt, 'ShaderNodeMapRange', x + 320, y); mr.clamp = True
+        mr.inputs['From Min'].default_value = 0.42; mr.inputs['From Max'].default_value = 0.58
+        nt.links.new(s, mr.inputs['Value'])
+        return mr.outputs['Result']
 
     def mask(name, x, y, scale=0.35, spread=0.3, lo=0.35, hi=0.65):
         at = N(nt, 'ShaderNodeAttribute', x, y)
@@ -259,7 +384,7 @@ def terrain_material(H=30.0):
     rock_f = None
     for key, m in (('forest', 'm_forest'), ('sed', 'm_sed'), ('rock', 'm_rock'), ('sand', 'm_sand'), ('snow', 'm_snow')):
         L = layer(key, y)
-        f = mask(m, -900, y)
+        f = height_blend(mask(m, -900, y), L['h'], -250, y + 150, -0.35 if key == 'snow' else 0.55)  # sneeuw vult eerst de holtes
         if key == 'rock':
             rock_f = f
         col = mix(nt, 'RGBA', f, col, L['col'], x=200, y=y)
@@ -269,18 +394,12 @@ def terrain_material(H=30.0):
         y -= 900
 
     # Grof reliëf bovenop de texturen: rotsbrokken op steile delen, zachte golving overal.
-    k = H / 30.0
-    crag = N(nt, 'ShaderNodeTexNoise', -400, -3800)
-    crag.inputs['Scale'].default_value = 0.45
-    crag.inputs['Detail'].default_value = 10.0
-    crag.inputs['Roughness'].default_value = 0.62
-    if 'Distortion' in crag.inputs:
-        crag.inputs['Distortion'].default_value = 0.4
-    nt.links.new(tc.outputs['Object'], crag.inputs['Vector'])
-    crag_h = math_node(nt, 'MULTIPLY_ADD', crag.outputs['Fac'], 0.9 * k, -200, -3800)
-    nt.nodes[-1].inputs[2].default_value = -0.45 * k
+    global DISP_K
+    k = DISP_K = H / 30.0
+    crag_h, crack = rock_relief(nt, tc.outputs['Object'], k, -1200, -3800)
     if rock_f is not None:
         crag_h = math_node(nt, 'MULTIPLY', crag_h, rock_f, 0, -3800)
+        crack = math_node(nt, 'MULTIPLY', crack, rock_f, 0, -3950)
     rip = N(nt, 'ShaderNodeTexNoise', -400, -4100)
     rip.inputs['Scale'].default_value = 1.8
     rip.inputs['Detail'].default_value = 6.0
@@ -313,6 +432,29 @@ def terrain_material(H=30.0):
     wet = N(nt, 'ShaderNodeAttribute', 500, -600); wet.attribute_name = 'm_wet'
     col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', wet.outputs['Fac'], 0.6, 650, -600), col, (0.5, 0.5, 0.5, 1), 'MULTIPLY', 800, 300)
     rough = mix(nt, 'FLOAT', wet.outputs['Fac'], rough, 0.15, x=800, y=-200)
+    # scheuren in de rots donker (vuil, schaduw, vocht)
+    col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', crack, 0.45, 650, 200), col, (0.3, 0.29, 0.27, 1), 'MULTIPLY', 800, 200)
+    # korstmos/mos op naar boven gerichte rotsvlakken, in vlekken
+    if rock_f is not None:
+        geo = N(nt, 'ShaderNodeNewGeometry', 300, 1200)
+        sep = N(nt, 'ShaderNodeSeparateXYZ', 450, 1200)
+        nt.links.new(geo.outputs['Normal'], sep.inputs[0])
+        up = N(nt, 'ShaderNodeMapRange', 600, 1200); up.clamp = True
+        up.inputs['From Min'].default_value = 0.55; up.inputs['From Max'].default_value = 0.85
+        nt.links.new(sep.outputs['Z'], up.inputs['Value'])
+        ln = N(nt, 'ShaderNodeTexNoise', 450, 1400)
+        ln.inputs['Scale'].default_value = 2.5; ln.inputs['Detail'].default_value = 8.0
+        nt.links.new(tc.outputs['Object'], ln.inputs['Vector'])
+        lm = N(nt, 'ShaderNodeMapRange', 600, 1400); lm.clamp = True
+        lm.inputs['From Min'].default_value = 0.5; lm.inputs['From Max'].default_value = 0.62
+        nt.links.new(ln.outputs['Fac'], lm.inputs['Value'])
+        lf = math_node(nt, 'MULTIPLY', up.outputs['Result'], lm.outputs['Result'], 780, 1300)
+        lf = math_node(nt, 'MULTIPLY', lf, rock_f, 900, 1300)
+        sn = N(nt, 'ShaderNodeAttribute', 780, 1500); sn.attribute_name = 'm_snow'   # niet onder de sneeuw
+        lf = math_node(nt, 'MULTIPLY', lf, math_node(nt, 'SUBTRACT', 1.0, sn.outputs['Fac'], 900, 1500), 1000, 1350)
+        lf = math_node(nt, 'MULTIPLY', lf, 0.7, 1100, 1350)
+        col = mix(nt, 'RGBA', lf, col, (0.36, 0.37, 0.2, 1), x=1100, y=1200)
+        rough = mix(nt, 'FLOAT', lf, rough, 0.95, x=1100, y=1000)
     # grootschalige variatie tegen herhaling van texturen
     nz = N(nt, 'ShaderNodeTexNoise', 500, 900); nz.inputs['Scale'].default_value = 0.08
     nt.links.new(tc.outputs['Object'], nz.inputs['Vector'])
@@ -358,10 +500,58 @@ def build_water(S):
         tr = principled_input(bsdf, 'Transmission Weight', 'Transmission')
         if tr:
             tr.default_value = 1.0
-    nz = N(nt, 'ShaderNodeTexNoise', -600, -300); nz.inputs['Scale'].default_value = 1.2; nz.inputs['Detail'].default_value = 6
-    bump = N(nt, 'ShaderNodeBump', -300, -300); bump.inputs['Strength'].default_value = 0.12; bump.inputs['Distance'].default_value = 0.05
-    nt.links.new(nz.outputs['Fac'], bump.inputs['Height'])
+    # Golven in wereldcoördinaten (de standaard 'Generated'-coördinaten van dit enorme blok gaven golven van
+    # kilometers -> spiegelglad water). Drie lagen, hoogte in scene-eenheden (1 eenheid = 5 m):
+    #   deining (~12 eenheden), windgolven (~1.5, gericht, verstoord) en fijne rimpels (~0.15, vervagen in de verte).
+    pos = N(nt, 'ShaderNodeNewGeometry', -1400, -300).outputs['Position']
+    wind = S.get('wind', 1.0)
+
+    def wnoise(scale, detail, amp, x, y, vec=None):
+        n = N(nt, 'ShaderNodeTexNoise', x, y)
+        n.inputs['Scale'].default_value = scale
+        n.inputs['Detail'].default_value = detail
+        nt.links.new(vec or pos, n.inputs['Vector'])
+        h = math_node(nt, 'MULTIPLY_ADD', n.outputs['Fac'], amp, x + 200, y)
+        nt.nodes[-1].inputs[2].default_value = -0.5 * amp
+        return h
+    swell = wnoise(0.08, 2.0, 0.05 * wind, -1100, -100)
+    # windgolven: banden dwars op de windrichting, verstoord met ruis zodat het geen ribbels worden
+    rot = N(nt, 'ShaderNodeVectorRotate', -1250, -500); rot.rotation_type = 'Z_AXIS'
+    rot.inputs['Angle'].default_value = math.radians(35)
+    nt.links.new(pos, rot.inputs['Vector'])
+    wv = N(nt, 'ShaderNodeTexWave', -1100, -500)
+    wv.wave_type = 'BANDS'; wv.bands_direction = 'X'
+    wv.inputs['Scale'].default_value = 0.09
+    wv.inputs['Distortion'].default_value = 12.0
+    wv.inputs['Detail'].default_value = 6.0
+    if 'Detail Scale' in wv.inputs:
+        wv.inputs['Detail Scale'].default_value = 2.0
+    nt.links.new(rot.outputs['Vector'], wv.inputs['Vector'])
+    wind_h = math_node(nt, 'MULTIPLY_ADD', wv.outputs['Fac'], 0.018 * wind, -900, -500)
+    nt.nodes[-1].inputs[2].default_value = -0.009 * wind
+    chop = wnoise(0.9, 4.0, 0.012 * wind, -1100, -750)
+    ripple = wnoise(7.0, 3.0, 0.004 * wind, -1100, -1000)
+    # rimpels vervagen met de afstand (anders flikkert het water in de verte)
+    cd = N(nt, 'ShaderNodeCameraData', -1100, -1250)
+    fade = N(nt, 'ShaderNodeMapRange', -900, -1250); fade.clamp = True
+    fade.inputs['From Min'].default_value = 4.0; fade.inputs['From Max'].default_value = 60.0
+    fade.inputs['To Min'].default_value = 1.0; fade.inputs['To Max'].default_value = 0.15
+    nt.links.new(cd.outputs['View Distance'], fade.inputs['Value'])
+    ripple = math_node(nt, 'MULTIPLY', ripple, fade.outputs['Result'], -700, -1000)
+    h = math_node(nt, 'ADD', swell, wind_h, -700, -300)
+    h = math_node(nt, 'ADD', h, chop, -600, -500)
+    h = math_node(nt, 'ADD', h, ripple, -500, -700)
+    bump = N(nt, 'ShaderNodeBump', -300, -300)
+    bump.inputs['Strength'].default_value = 1.0
+    bump.inputs['Distance'].default_value = 1.0
+    nt.links.new(h, bump.inputs['Height'])
     nt.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
+    # iets ruwer waar de rimpels sterk zijn: zachtere, realistischere reflecties
+    rr = N(nt, 'ShaderNodeMapRange', -300, 0)
+    rr.inputs['To Min'].default_value = 0.015; rr.inputs['To Max'].default_value = 0.045
+    nt.links.new(fade.outputs['Result'], rr.inputs['Value'])
+    rr.inputs['From Min'].default_value = 0.15; rr.inputs['From Max'].default_value = 1.0
+    nt.links.new(rr.outputs['Result'], bsdf.inputs['Roughness'])
     if clear_water:
         vol = N(nt, 'ShaderNodeVolumeAbsorption', -300, -600)
         vol.inputs['Color'].default_value = (0.25, 0.55, 0.55, 1)
@@ -1049,6 +1239,8 @@ SPECIES = {
     'deadwood':   {'assets': ['dead_tree_trunk'], 'size': (0.7, 1.1), 'align': True, 'plant': False},
     'mossrocks':  {'assets': ['rock_moss_set_01', 'rock_moss_set_02'], 'size': (0.7, 1.8), 'align': True, 'plant': False},
     'stones':     {'assets': ['stone_01', 'rock_07', 'rock_09'], 'size': (0.4, 1.6), 'align': True, 'plant': False},
+    # kiezels/grind: dezelfde stenen, veel kleiner en veel dichter (zelfde meshes -> nauwelijks extra geheugen)
+    'pebbles':    {'assets': ['stone_01', 'rock_07', 'rock_09'], 'size': (0.06, 0.28), 'align': True, 'plant': False},
     'gazania':    {'assets': ['flower_gazania'], 'size': (0.8, 1.5), 'align': False, 'plant': True},
     'ursinia':    {'assets': ['flower_ursinia'], 'size': (0.8, 1.5), 'align': False, 'plant': True},
     'empodium':   {'assets': ['flower_empodium'], 'size': (0.8, 1.5), 'align': False, 'plant': True},
@@ -1064,6 +1256,9 @@ MASKS = {
     'scree':  [('m_sed', 0.15, 0.6, False)],
     'open':   [('m_forest', 0.1, 0.4, True), ('m_rock', 0.3, 0.6, True)],
     'alpine': [('m_alp', 0.1, 0.7, False), ('m_rock', 0.4, 0.7, True)],
+    'beach':  [('m_sand', 0.2, 0.6, False)],
+    'ledge':  [('m_rock', 0.1, 0.35, False), ('m_rock', 0.5, 0.8, True)],   # rand van rotspartijen
+    'path':   [('grass_d', 0.05, 0.3, False), ('grass_d', 0.5, 0.8, True)], # waar het gras dunner wordt
 }
 GLOBAL_MASK = [('m_snow', 0.1, 0.4, True), ('m_wet', 0.3, 0.8, True)]
 
@@ -1078,6 +1273,10 @@ BIOMES = {
         ('stumps', 0.04, 'forest', None, 3.0), ('deadwood', 0.015, 'forest', None, 3.0),
         ('mossrocks', 0.1, 'forest', (0.5, 0.45), 3.0), ('stones', 0.35, 'scree', None, 3.0),
         ('stones', 0.12, 'rocky', None, 3.0),
+        ('pebbles', 18.0, 'scree', (1.4, 0.35), 0.25), ('pebbles', 10.0, 'beach', (1.0, 0.4), 0.25),
+        ('pebbles', 6.0, 'ledge', (1.2, 0.4), 0.25), ('pebbles', 3.0, 'path', (1.6, 0.5), 0.25),
+        ('branches', 0.3, 'beach', None, 1.5), ('weeds', 1.5, 'ledge', (0.9, 0.45), 1.0),
+        ('moss', 2.0, 'ledge', (0.8, 0.4), 1.0),
     ],
     'naaldbos': [
         ('moss', 6.0, 'forest', (0.7, 0.3), 1.0), ('branches', 1.5, 'forest', None, 1.5),
@@ -1086,18 +1285,25 @@ BIOMES = {
         ('stumps', 0.08, 'forest', None, 3.0), ('deadwood', 0.04, 'forest', None, 3.0),
         ('mossrocks', 0.2, 'forest', (0.5, 0.4), 3.0), ('shrubs', 0.06, 'edge', (0.4, 0.35), 3.0),
         ('stones', 0.3, 'scree', None, 3.0),
+        ('pebbles', 12.0, 'scree', (1.4, 0.35), 0.25), ('pebbles', 6.0, 'beach', (1.0, 0.4), 0.25),
+        ('moss', 2.5, 'ledge', (0.8, 0.35), 1.0), ('branches', 0.4, 'beach', None, 1.5),
     ],
     'alpien': [
         ('stones', 0.8, 'scree', None, 3.0), ('stones', 0.4, 'rocky', None, 3.0),
         ('stones', 0.15, 'alpine', (0.6, 0.4), 3.0), ('moss', 2.5, 'alpine', (0.9, 0.4), 1.0),
         ('dandelion', 3.0, 'meadow', (0.9, 0.55), 1.0), ('sorrel', 2.0, 'alpine', (1.2, 0.45), 1.0),
         ('shrubs', 0.04, 'open', (0.4, 0.55), 3.0), ('mossrocks', 0.12, 'open', (0.4, 0.5), 3.0),
+        ('pebbles', 25.0, 'scree', (1.4, 0.3), 0.25), ('pebbles', 12.0, 'alpine', (1.1, 0.4), 0.25),
+        ('pebbles', 8.0, 'ledge', (1.2, 0.35), 0.25), ('pebbles', 8.0, 'beach', (1.0, 0.4), 0.25),
+        ('weeds', 1.0, 'ledge', (0.9, 0.5), 1.0),
     ],
     'bloemenveld': [
         ('gazania', 6.0, 'meadow', (0.8, 0.4), 1.0), ('ursinia', 6.0, 'meadow', (0.8, 0.4), 1.0),
         ('empodium', 4.0, 'meadow', (1.2, 0.45), 1.0), ('dandelion', 3.0, 'meadow', (0.9, 0.5), 1.0),
         ('rooibos', 0.15, 'open', (0.4, 0.4), 3.0), ('stones', 0.3, 'scree', None, 3.0),
         ('shrubs', 0.05, 'edge', (0.4, 0.4), 3.0),
+        ('pebbles', 10.0, 'scree', (1.4, 0.35), 0.25), ('pebbles', 8.0, 'beach', (1.0, 0.4), 0.25),
+        ('pebbles', 2.5, 'path', (1.6, 0.5), 0.25),
     ],
 }
 
@@ -1201,6 +1407,37 @@ def mask_field(ng, terms, x, y):
     return out
 
 
+DISP_K = 1.0   # wordt in terrain_material gezet (heightScale / 30)
+
+
+def follow_displacement(ng, points, normal, x, y):
+    """Zet verspreide punten op het verplaatste oppervlak: dezelfde golvings-ruis als in het terreinmateriaal
+    (Noise schaal 1.8, detail 6, x grass_d-demping). Anders zweven kleine stenen of zakken ze weg."""
+    k = DISP_K
+    nz = N(ng, 'ShaderNodeTexNoise', x, y)
+    nz.inputs['Scale'].default_value = 1.8
+    nz.inputs['Detail'].default_value = 6.0
+    ng.links.new(N(ng, 'GeometryNodeInputPosition', x - 200, y).outputs[0], nz.inputs['Vector'])
+    h = math_node(ng, 'MULTIPLY_ADD', nz.outputs['Fac'], 0.16 * k, x + 200, y)
+    ng.nodes[-1].inputs[2].default_value = -0.08 * k
+    keep = math_node(ng, 'MULTIPLY_ADD', named(ng, 'grass_d', 'FLOAT', x, y - 200), -0.92, x + 200, y - 200)
+    ng.nodes[-1].inputs[2].default_value = 1.0
+    h = math_node(ng, 'MULTIPLY', h, keep, x + 360, y)
+    # rotsreliëf (zelfde functie als in het materiaal), benaderd met het rotsmasker zonder textuur-overgang
+    rh, _ = rock_relief(ng, N(ng, 'GeometryNodeInputPosition', x - 200, y - 500).outputs[0], k, x, y - 500)
+    rm = N(ng, 'ShaderNodeMapRange', x + 200, y - 350); rm.clamp = True
+    rm.inputs['From Min'].default_value = 0.35; rm.inputs['From Max'].default_value = 0.65
+    ng.links.new(named(ng, 'm_rock', 'FLOAT', x, y - 350), rm.inputs['Value'])
+    h = math_node(ng, 'ADD', h, math_node(ng, 'MULTIPLY', rh, rm.outputs['Result'], x + 1300, y - 400), x + 1450, y)
+    off = N(ng, 'ShaderNodeVectorMath', x + 520, y, operation='SCALE')
+    ng.links.new(normal, off.inputs[0])
+    ng.links.new(h, off.inputs['Scale'])
+    sp = N(ng, 'GeometryNodeSetPosition', x + 700, y)
+    ng.links.new(points, sp.inputs['Geometry'])
+    ng.links.new(off.outputs['Vector'], sp.inputs['Offset'])
+    return sp.outputs['Geometry']
+
+
 def biome_layer(idx, terrain, cam, coll, spec, density, mask_name, patch, radius, F, scale_k, seed):
     """Eén verspreidlaag: punten op het terrein binnen beeld en straal, dichtheid = masker x vlekken x afstand."""
     ng = gn_new(f'TF_Biome_{idx:02d}_{coll.name}')
@@ -1278,7 +1515,8 @@ def biome_layer(idx, terrain, cam, coll, spec, density, mask_name, patch, radius
     live(rv.inputs)[1].default_value = max(0, len(coll.objects) - 1)
     live(rv.inputs)[-1].default_value = seed + 3
     iop = N(ng, 'GeometryNodeInstanceOnPoints', 1000, 200)
-    ng.links.new(dp.outputs['Points'], iop.inputs['Points'])
+    pts = follow_displacement(ng, dp.outputs['Points'], dp.outputs['Normal'], 100, 700)
+    ng.links.new(pts, iop.inputs['Points'])
     ng.links.new(co.outputs['Instances'], iop.inputs['Instance'])
     iop.inputs['Pick Instance'].default_value = True
     ng.links.new(live(rv.outputs)[0], iop.inputs['Instance Index'])
@@ -1350,9 +1588,14 @@ def setup_render(S):
     r = S['render']
     sc.render.engine = 'CYCLES'
     device = 'CPU'
+    # Voorkeursapparaat: scene.json render.device > bridge/config.json "device" > CUDA.
+    # CUDA bouwt de BVH op de CPU en vraagt minder piekgeheugen op de GPU dan OptiX;
+    # OptiX is meestal sneller bij het samplen (RT-cores), maar loopt eerder vol bij zware scènes.
+    want = str(r.get('device') or read_config().get('device') or 'CUDA').upper()
+    order = [] if want == 'CPU' else [want] + [t for t in ('OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL') if t != want]
     try:
         prefs = bpy.context.preferences.addons['cycles'].preferences
-        for t in ('OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL'):
+        for t in order:
             try:
                 prefs.compute_device_type = t
             except Exception:
@@ -1370,7 +1613,7 @@ def setup_render(S):
                 break
     except Exception as e:
         print('[TF] GPU-instelling mislukt:', e)
-    if device == 'CPU':
+    if device == 'CPU' and want != 'CPU':
         print('[TF] Geen bruikbare GPU gevonden. Werk de NVIDIA/AMD-driver bij voor (veel) snellere renders.', flush=True)
     print('[TF] render-apparaat:', device, flush=True)
     cy = sc.cycles
@@ -1390,8 +1633,8 @@ def setup_render(S):
     setc('max_bounces', b)
     setc('diffuse_bounces', max(3, b // 3))
     setc('glossy_bounces', max(3, b // 3))
-    setc('transmission_bounces', b)
-    setc('transparent_max_bounces', 64)
+    setc('transmission_bounces', max(4, b // 2))
+    setc('transparent_max_bounces', 24)       # genoeg voor lagen gras/bladeren met alpha; 64 kostte veel tijd
     setc('volume_bounces', 1 if b >= 12 else 0)
     setc('sample_clamp_indirect', 8.0)        # geen 'vuurvliegjes' (felle losse pixels)
     setc('blur_glossy', 0.5)
@@ -1411,9 +1654,11 @@ def setup_render(S):
     setc('denoising_quality', 'HIGH')
     setc('denoising_use_gpu', device != 'CPU')
     # Adaptieve onderverdeling van het terrein
-    setc('dicing_rate', Q['dicing'])
-    setc('offscreen_dicing_scale', 6.0)
-    setc('max_subdivisions', 12)
+    # De fijnheid staat al op de modifier (adaptive_pixel_size). Cycles vermenigvuldigt die met de
+    # scène-dicing_rate, dus die moet 1.0 blijven: anders werd 0.7 px effectief 0.49 px (~2x zoveel driehoeken).
+    setc('dicing_rate', 1.0)
+    setc('offscreen_dicing_scale', 8.0)
+    setc('max_subdivisions', 8)               # 512-raster op 160 m: 2^8 per patch = ~1 mm, ruim genoeg
     try:
         bpy.context.view_layer.cycles.denoising_store_passes = False
     except Exception:
@@ -1525,6 +1770,10 @@ try:
     main()
 except Exception:
     tb = traceback.format_exc()
+    if 'out of GPU' in tb or 'out of memory' in tb.lower():
+        tb = ('Te weinig geheugen op de videokaart voor deze scène.\n'
+              'Probeer: een lagere kwaliteit (Hoog i.p.v. Ultra), minder gras/biome-dichtheid, '
+              'of zet in bridge/config.json "device": "CUDA" (OptiX vraagt meer piekgeheugen).\n\n') + tb
     print(tb, flush=True)
     with open(os.path.join(JOB, 'error.txt'), 'w', encoding='utf-8') as f:
         f.write(tb)
