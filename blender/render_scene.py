@@ -19,8 +19,8 @@ LAYERS = {
     'grass':  ('aerial_grass_rock', 6.0, False, 0.06),
     'forest': ('forest_leaves_02', 1.6, False, 0.05),
     'sed':    ('aerial_rocks_02', 5.0, False, 0.16),
-    'rock':   ('rock_face_03', 4.5, True, 0.35),   # kleinere tegel = meer detail; grof reliëf komt uit rock_relief
-    'sand':   ('coast_sand_01', 2.0, False, 0.03),
+    'rock':   ('rock_face_03', 3.5, True, 0.35),   # kleinere tegel = meer detail; grof reliëf komt uit rock_relief
+    'sand':   ('coast_sand_01', 3.0, False, 0.05), # grotere tegel tegen herhaling; iets meer korrelreliëf
     'snow':   ('snow_field_aerial', 8.0, False, 0.08),
 }
 
@@ -196,7 +196,7 @@ def build_terrain(S):
         print(f"[TF] adaptieve onderverdeling aan ({Q['dicing']} px)", flush=True)
     except Exception as e:
         print('[TF] adaptieve onderverdeling niet beschikbaar:', e, flush=True)
-    ob.data.materials.append(terrain_material(H))
+    ob.data.materials.append(terrain_material(H, S['water']['level'] if S['water']['enabled'] else None))
     return ob
 
 
@@ -230,8 +230,8 @@ def rock_relief(nt, vec, k, x, y):
         v.inputs['Randomness'].default_value = 1.0
         nt.links.new(sv.outputs[0], v.inputs['Vector'])
     # per blok een eigen hoogte (uitstekende platen) + bolle bovenkant
-    blk = math_node(nt, 'MULTIPLY_ADD', vo.outputs['Color'], 0.45 * k, x + 650, y - 200)
-    nt.nodes[-1].inputs[2].default_value = -0.22 * k
+    blk = math_node(nt, 'MULTIPLY_ADD', vo.outputs['Color'], 0.3 * k, x + 650, y - 200)
+    nt.nodes[-1].inputs[2].default_value = -0.15 * k
     dome = math_node(nt, 'MULTIPLY_ADD', vo.outputs['Distance'], -0.2 * k, x + 650, y - 330)
     nt.nodes[-1].inputs[2].default_value = 0.07 * k
     cr = N(nt, 'ShaderNodeMapRange', x + 650, y - 500); cr.clamp = True
@@ -243,7 +243,7 @@ def rock_relief(nt, vec, k, x, y):
     cm.inputs['Scale'].default_value = 0.7; cm.inputs['Detail'].default_value = 2.0
     nt.links.new(vec, cm.inputs['Vector'])
     cmr = N(nt, 'ShaderNodeMapRange', x + 650, y - 700); cmr.clamp = True
-    cmr.inputs['From Min'].default_value = 0.47; cmr.inputs['From Max'].default_value = 0.6
+    cmr.inputs['From Min'].default_value = 0.52; cmr.inputs['From Max'].default_value = 0.64
     nt.links.new(cm.outputs['Fac'], cmr.inputs['Value'])
     crack = math_node(nt, 'MULTIPLY', cr.outputs['Result'], cmr.outputs['Result'], x + 800, y - 600)
     h = math_node(nt, 'ADD', h, blk, x + 850, y - 100)
@@ -252,7 +252,7 @@ def rock_relief(nt, vec, k, x, y):
     return h, crack
 
 
-def terrain_material(H=30.0):
+def terrain_material(H=30.0, water_lvl=None):
     mat = bpy.data.materials.new('TF_Terrain')
     mat.use_nodes = True
     try:
@@ -377,6 +377,28 @@ def terrain_material(H=30.0):
         nt.links.new(v, mr.inputs['Value'])
         return mr.outputs['Result']
 
+    # Strand-overgang: band rond de waterlijn op wereldhoogte, dus óók op steile kusten altijd een strook
+    # zand/kiezelstrand in plaats van gras of rots die hard het donkere water in duikt.
+    shore = None
+    if water_lvl is not None:
+        sz = N(nt, 'ShaderNodeSeparateXYZ', -2200, 3200)
+        nt.links.new(tc.outputs['Object'], sz.inputs[0])
+        s_up = N(nt, 'ShaderNodeMapRange', -2000, 3300); s_up.clamp = True
+        s_up.inputs['From Min'].default_value = water_lvl - 1.2; s_up.inputs['From Max'].default_value = water_lvl - 0.2
+        nt.links.new(sz.outputs['Z'], s_up.inputs['Value'])
+        # rafelige bovenrand: de hoogte verschuift per plek met ruis, anders een kaarsrechte hoogtelijn
+        se = N(nt, 'ShaderNodeTexNoise', -2200, 2950)
+        se.inputs['Scale'].default_value = 0.25; se.inputs['Detail'].default_value = 4.0
+        nt.links.new(tc.outputs['Object'], se.inputs['Vector'])
+        zoff = math_node(nt, 'MULTIPLY_ADD', se.outputs['Fac'], 1.6, -2000, 2950)
+        nt.nodes[-1].inputs[2].default_value = -0.8
+        zr = math_node(nt, 'ADD', sz.outputs['Z'], zoff, -1850, 3050)
+        s_dn = N(nt, 'ShaderNodeMapRange', -1700, 3100); s_dn.clamp = True
+        s_dn.inputs['From Min'].default_value = water_lvl + 0.5; s_dn.inputs['From Max'].default_value = water_lvl + 1.8
+        s_dn.inputs['To Min'].default_value = 1.0; s_dn.inputs['To Max'].default_value = 0.0
+        nt.links.new(zr, s_dn.inputs['Value'])
+        shore = math_node(nt, 'MULTIPLY', s_up.outputs['Result'], s_dn.outputs['Result'], -1550, 3250)
+
     progress('Texturen laden (Poly Haven)', 12)
     g = layer('grass', 1600)
     col, rough, nor, disp = g['col'], g['rough'], g['nor'], g['disp']
@@ -385,6 +407,8 @@ def terrain_material(H=30.0):
     for key, m in (('forest', 'm_forest'), ('sed', 'm_sed'), ('rock', 'm_rock'), ('sand', 'm_sand'), ('snow', 'm_snow')):
         L = layer(key, y)
         f = height_blend(mask(m, -900, y), L['h'], -250, y + 150, -0.35 if key == 'snow' else 0.55)  # sneeuw vult eerst de holtes
+        if key == 'sand' and shore is not None:
+            f = math_node(nt, 'MAXIMUM', f, shore, -50, y + 150)   # bij de waterlijn altijd strand
         if key == 'rock':
             rock_f = f
         col = mix(nt, 'RGBA', f, col, L['col'], x=200, y=y)
@@ -414,6 +438,11 @@ def terrain_material(H=30.0):
     fine = math_node(nt, 'ADD', disp, rip_h, 200, -4050)
     fine = math_node(nt, 'MULTIPLY', fine, keep, 300, -4050)
     total = math_node(nt, 'ADD', fine, crag_h, 450, -3900)
+    if shore is not None:
+        # het strand is vlak: rotsbrokken en grove golving lopen niet tot in het water door
+        damp = math_node(nt, 'MULTIPLY_ADD', shore, -0.85, 500, -3750)
+        nt.nodes[-1].inputs[2].default_value = 1.0
+        total = math_node(nt, 'MULTIPLY', total, damp, 600, -3900)
     dn = N(nt, 'ShaderNodeDisplacement', 1100, -500)
     dn.inputs['Midlevel'].default_value = 0.0
     dn.inputs['Scale'].default_value = 1.0
@@ -432,8 +461,15 @@ def terrain_material(H=30.0):
     wet = N(nt, 'ShaderNodeAttribute', 500, -600); wet.attribute_name = 'm_wet'
     col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', wet.outputs['Fac'], 0.6, 650, -600), col, (0.5, 0.5, 0.5, 1), 'MULTIPLY', 800, 300)
     rough = mix(nt, 'FLOAT', wet.outputs['Fac'], rough, 0.15, x=800, y=-200)
+    if shore is not None and water_lvl is not None:
+        # natte strook vlak boven en onder de waterlijn: donkerder zand, glanzend
+        wz = N(nt, 'ShaderNodeMapRange', 500, -850); wz.clamp = True
+        wz.inputs['From Min'].default_value = water_lvl + 0.45; wz.inputs['From Max'].default_value = water_lvl + 0.05
+        nt.links.new(sz.outputs['Z'], wz.inputs['Value'])
+        col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', wz.outputs['Result'], 0.8, 650, -850), col, (0.42, 0.4, 0.38, 1), 'MULTIPLY', 800, -850)
+        rough = mix(nt, 'FLOAT', wz.outputs['Result'], rough, 0.1, x=800, y=-1000)
     # scheuren in de rots donker (vuil, schaduw, vocht)
-    col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', crack, 0.45, 650, 200), col, (0.3, 0.29, 0.27, 1), 'MULTIPLY', 800, 200)
+    col = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY', crack, 0.3, 650, 200), col, (0.45, 0.43, 0.41, 1), 'MULTIPLY', 800, 200)
     # korstmos/mos op naar boven gerichte rotsvlakken, in vlekken
     if rock_f is not None:
         geo = N(nt, 'ShaderNodeNewGeometry', 300, 1200)
@@ -515,6 +551,16 @@ def build_water(S):
         nt.nodes[-1].inputs[2].default_value = -0.5 * amp
         return h
     swell = wnoise(0.08, 2.0, 0.05 * wind, -1100, -100)
+    # vlagen: grote rustige en ruwe plekken (anders is het wateroppervlak overal hetzelfde -> herhaling)
+    gn = N(nt, 'ShaderNodeTexNoise', -1400, 100)
+    gn.inputs['Scale'].default_value = 0.013
+    gn.inputs['Detail'].default_value = 3.0
+    nt.links.new(pos, gn.inputs['Vector'])
+    gm = N(nt, 'ShaderNodeMapRange', -1250, 100); gm.clamp = True
+    gm.inputs['From Min'].default_value = 0.35; gm.inputs['From Max'].default_value = 0.68
+    gm.inputs['To Min'].default_value = 0.15; gm.inputs['To Max'].default_value = 1.3
+    nt.links.new(gn.outputs['Fac'], gm.inputs['Value'])
+    gust = gm.outputs['Result']
     # windgolven: banden dwars op de windrichting, verstoord met ruis zodat het geen ribbels worden
     rot = N(nt, 'ShaderNodeVectorRotate', -1250, -500); rot.rotation_type = 'Z_AXIS'
     rot.inputs['Angle'].default_value = math.radians(35)
@@ -522,14 +568,15 @@ def build_water(S):
     wv = N(nt, 'ShaderNodeTexWave', -1100, -500)
     wv.wave_type = 'BANDS'; wv.bands_direction = 'X'
     wv.inputs['Scale'].default_value = 0.09
-    wv.inputs['Distortion'].default_value = 12.0
-    wv.inputs['Detail'].default_value = 6.0
+    wv.inputs['Distortion'].default_value = 18.0
+    wv.inputs['Detail'].default_value = 8.0
     if 'Detail Scale' in wv.inputs:
-        wv.inputs['Detail Scale'].default_value = 2.0
+        wv.inputs['Detail Scale'].default_value = 3.0
     nt.links.new(rot.outputs['Vector'], wv.inputs['Vector'])
     wind_h = math_node(nt, 'MULTIPLY_ADD', wv.outputs['Fac'], 0.018 * wind, -900, -500)
     nt.nodes[-1].inputs[2].default_value = -0.009 * wind
-    chop = wnoise(0.9, 4.0, 0.012 * wind, -1100, -750)
+    wind_h = math_node(nt, 'MULTIPLY', wind_h, gust, -750, -500)
+    chop = math_node(nt, 'MULTIPLY', wnoise(0.9, 4.0, 0.012 * wind, -1100, -750), gust, -750, -750)
     ripple = wnoise(7.0, 3.0, 0.004 * wind, -1100, -1000)
     # rimpels vervagen met de afstand (anders flikkert het water in de verte)
     cd = N(nt, 'ShaderNodeCameraData', -1100, -1250)
@@ -546,12 +593,14 @@ def build_water(S):
     bump.inputs['Distance'].default_value = 1.0
     nt.links.new(h, bump.inputs['Height'])
     nt.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
-    # iets ruwer waar de rimpels sterk zijn: zachtere, realistischere reflecties
+    # iets ruwer waar de rimpels sterk zijn; in rustige plekken (vlagen) juist gladder -> grote, trage variatie
     rr = N(nt, 'ShaderNodeMapRange', -300, 0)
     rr.inputs['To Min'].default_value = 0.015; rr.inputs['To Max'].default_value = 0.045
     nt.links.new(fade.outputs['Result'], rr.inputs['Value'])
     rr.inputs['From Min'].default_value = 0.15; rr.inputs['From Max'].default_value = 1.0
-    nt.links.new(rr.outputs['Result'], bsdf.inputs['Roughness'])
+    gr = math_node(nt, 'MULTIPLY_ADD', gust, 0.55, -150, 100)
+    nt.nodes[-1].inputs[2].default_value = 0.45
+    nt.links.new(math_node(nt, 'MULTIPLY', rr.outputs['Result'], gr, -100, 0), bsdf.inputs['Roughness'])
     if clear_water:
         vol = N(nt, 'ShaderNodeVolumeAbsorption', -300, -600)
         vol.inputs['Color'].default_value = (0.25, 0.55, 0.55, 1)

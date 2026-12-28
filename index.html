@@ -1143,7 +1143,7 @@ function sceneMasks(T){
     const rock=sm(sl+ero*0.08,0.24,0.40);
     M.m_rock[i]=rock;
     M.m_snow[i]=sm(h,P.snow,P.snow+0.05)*(1-sm(sl,0.30,0.5));
-    M.m_sand[i]=1-sm(h,P.water+0.004,P.water+0.02);
+    M.m_sand[i]=1-sm(h,P.water+0.012,P.water+0.05);   // breder strand; de waterlijn zelf krijgt in Blender altijd zand
     M.m_sed[i]=sm(dep,0.35,0.85)*(1-rock)*0.85;
     M.m_forest[i]=f*(1-rock);
     M.m_cav[i]=T.cav?T.cav[i]:0;
