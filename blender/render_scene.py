@@ -14,15 +14,24 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(ROOT, 'cache')
 UA = {'User-Agent': 'TerrainForge/0.5 (Blender renderer)'}
 
-# Poly Haven (CC0) texturen per grondlaag: (asset, tegelgrootte in scene-eenheden, box-projectie)
+# Poly Haven (CC0) texturen per grondlaag: (asset, tegelgrootte in scene-eenheden, box-projectie, reliëfdiepte)
 LAYERS = {
-    'grass':  ('aerial_grass_rock', 6.0, False),
-    'forest': ('forest_leaves_02', 1.6, False),
-    'sed':    ('aerial_rocks_02', 5.0, False),
-    'rock':   ('rock_face_03', 6.0, True),
-    'sand':   ('coast_sand_01', 2.0, False),
-    'snow':   ('snow_field_aerial', 8.0, False),
+    'grass':  ('aerial_grass_rock', 6.0, False, 0.06),
+    'forest': ('forest_leaves_02', 1.6, False, 0.05),
+    'sed':    ('aerial_rocks_02', 5.0, False, 0.16),
+    'rock':   ('rock_face_03', 6.0, True, 0.45),
+    'sand':   ('coast_sand_01', 2.0, False, 0.03),
+    'snow':   ('snow_field_aerial', 8.0, False, 0.08),
 }
+
+# Kwaliteitsniveaus (komen uit de browser als S['quality']); waarden hier zijn de terugval.
+QUALITY = {
+    'test':   {'dicing': 2.5, 'tex': '1k', 'bounces': 6},
+    'normal': {'dicing': 1.5, 'tex': '2k', 'bounces': 8},
+    'high':   {'dicing': 1.0, 'tex': '2k', 'bounces': 12},
+    'ultra':  {'dicing': 0.7, 'tex': '4k', 'bounces': 16},
+}
+Q = dict(QUALITY['high'])
 FALLBACK = {'grass': (0.17, 0.25, 0.07, 1), 'forest': (0.11, 0.10, 0.06, 1), 'sed': (0.40, 0.34, 0.25, 1),
             'rock': (0.40, 0.37, 0.33, 1), 'sand': (0.68, 0.60, 0.44, 1), 'snow': (0.92, 0.94, 0.98, 1)}
 
@@ -68,9 +77,12 @@ def ph_tex(asset, res='2k'):
     except Exception as e:
         print('[TF] Poly Haven niet bereikbaar voor', asset, e)
         return out
-    for key, short in (('Diffuse', 'diff'), ('nor_gl', 'nor'), ('Rough', 'rough')):
+    for key, short, fmts in (('Diffuse', 'diff', ('jpg',)), ('nor_gl', 'nor', ('jpg',)), ('Rough', 'rough', ('jpg',)),
+                             ('Displacement', 'disp', ('png', 'jpg'))):
         try:
-            url = j[key][res]['jpg']['url']
+            entry = j[key].get(res) or j[key].get('2k')
+            fmt = next(f for f in fmts if f in entry)
+            url = entry[fmt]['url']
             out[short] = download(url, os.path.join(CACHE, 'textures', os.path.basename(url)))
         except Exception as e:
             print('[TF] textuur ontbreekt', asset, key, e, flush=True)
@@ -143,53 +155,51 @@ def build_terrain(S):
     verts[..., 0] = xs[None, :]
     verts[..., 1] = -xs[:, None]
     verts[..., 2] = h * H
-    idx = np.arange(n * n).reshape(n, n)
+    idx = np.arange(n * n, dtype=np.int32).reshape(n, n)
     a, b, c, d = idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:], idx[1:, :-1]
     quads = np.stack([a, d, c, b], axis=-1).reshape(-1, 4)
     me = bpy.data.meshes.new('Terrain')
-    me.from_pydata(verts.reshape(-1, 3).tolist(), [], quads.tolist())
-    me.update()
-    try:
-        me.shade_smooth()
-    except AttributeError:
-        me.polygons.foreach_set('use_smooth', [True] * len(me.polygons))
+    # snel opbouwen met foreach_set (ook bij 1024x1024 nog vlot)
+    me.vertices.add(n * n)
+    me.vertices.foreach_set('co', verts.ravel())
+    me.loops.add(quads.size)
+    me.loops.foreach_set('vertex_index', quads.ravel())
+    me.polygons.add(len(quads))
+    me.polygons.foreach_set('loop_start', np.arange(0, quads.size, 4, dtype=np.int32))
+    me.update(calc_edges=True)
+    me.validate()
+    me.polygons.foreach_set('use_smooth', np.ones(len(me.polygons), dtype=bool))
     for name, b64 in S['masks'].items():
         at = me.attributes.new(name, 'FLOAT', 'POINT')
         at.data.foreach_set('value', f32(b64))
     ob = bpy.data.objects.new('Terrain', me)
     bpy.context.scene.collection.objects.link(ob)
-    sub = ob.modifiers.new('Smooth', 'SUBSURF')
+    # Adaptieve onderverdeling: dichtbij de camera tot op pixelniveau verfijnd, ver weg grover.
+    # Het fijne reliëf (rotsbrokken, steentjes, sneeuwkorst) komt uit echte displacement in het materiaal.
+    sub = ob.modifiers.new('Detail', 'SUBSURF')
     sub.levels = 0
     sub.render_levels = 2
-    # extra reliëf: grove brokken op rotsen, fijne oneffenheden overal (weegt via vertex group)
-    m_rock = f32(S['masks']['m_rock'])
-    m_snow = f32(S['masks']['m_snow'])
-    vg_rock = ob.vertex_groups.new(name='rock')
-    vg_all = ob.vertex_groups.new(name='ground')
-    for i in range(n * n):
-        vg_rock.add([i], float(min(1.0, m_rock[i] * 1.2 + 0.05) * (1 - 0.6 * m_snow[i])), 'REPLACE')
-        vg_all.add([i], 1.0 - 0.7 * float(m_rock[i]), 'REPLACE')
-    for name, ttype, scale, depth, strength, group in (
-            ('Crags', 'CLOUDS', 2.2, 5, 1.1 * H / 30, 'rock'),
-            ('Ripples', 'CLOUDS', 0.6, 3, 0.12 * H / 30, 'ground')):
-        tex = bpy.data.textures.new('TF_' + name, ttype)
-        tex.noise_scale = scale
-        tex.noise_depth = depth
-        if hasattr(tex, 'noise_type'):
-            tex.noise_type = 'HARD_NOISE' if name == 'Crags' else 'SOFT_NOISE'
-        dm = ob.modifiers.new(name, 'DISPLACE')
-        dm.texture = tex
-        dm.texture_coords = 'GLOBAL'
-        dm.strength = strength
-        dm.mid_level = 0.5
-        dm.vertex_group = group
-    ob.data.materials.append(terrain_material())
+    try:
+        sub.use_adaptive_subdivision = True
+        sub.adaptive_space = 'PIXEL'
+        sub.adaptive_pixel_size = Q['dicing']
+        print(f"[TF] adaptieve onderverdeling aan ({Q['dicing']} px)", flush=True)
+    except Exception as e:
+        print('[TF] adaptieve onderverdeling niet beschikbaar:', e, flush=True)
+    ob.data.materials.append(terrain_material(H))
     return ob
 
 
-def terrain_material():
+def terrain_material(H=30.0):
     mat = bpy.data.materials.new('TF_Terrain')
     mat.use_nodes = True
+    try:
+        mat.displacement_method = 'BOTH'   # echte displacement + bump voor het allerfijnste detail
+    except Exception:
+        try:
+            mat.cycles.displacement_method = 'BOTH'
+        except Exception:
+            pass
     nt = mat.node_tree
     nt.nodes.clear()
     out = N(nt, 'ShaderNodeOutputMaterial', 1400, 0)
@@ -198,11 +208,11 @@ def terrain_material():
     tc = N(nt, 'ShaderNodeTexCoord', -2200, 0)
 
     def layer(key, y):
-        asset, tile, box = LAYERS[key]
+        asset, tile, box, depth = LAYERS[key]
         mp = N(nt, 'ShaderNodeMapping', -2000, y)
         mp.inputs['Scale'].default_value = (1 / tile, 1 / tile, 1 / tile)
         nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
-        t = ph_tex(asset)
+        t = ph_tex(asset, Q['tex'])
 
         def img(path, noncolor, dy):
             im = N(nt, 'ShaderNodeTexImage', -1750, y + dy)
@@ -214,10 +224,16 @@ def terrain_material():
                 im.projection_blend = 0.35
             nt.links.new(mp.outputs['Vector'], im.inputs['Vector'])
             return im.outputs['Color']
+        disp = 0.0
+        if 'disp' in t:
+            # hoogte rond 0: (disp - 0.5) * diepte
+            disp = math_node(nt, 'MULTIPLY_ADD', img(t['disp'], True, -840), depth, -1500, y - 840)
+            nt.nodes[-1].inputs[2].default_value = -0.5 * depth
         return {
             'col': img(t['diff'], False, 0) if 'diff' in t else FALLBACK[key],
             'rough': img(t['rough'], True, -280) if 'rough' in t else 0.9,
             'nor': img(t['nor'], True, -560) if 'nor' in t else (0.5, 0.5, 1.0, 1.0),
+            'disp': disp,
         }
 
     def mask(name, x, y, scale=0.35, spread=0.3, lo=0.35, hi=0.65):
@@ -238,15 +254,52 @@ def terrain_material():
 
     progress('Texturen laden (Poly Haven)', 12)
     g = layer('grass', 1600)
-    col, rough, nor = g['col'], g['rough'], g['nor']
+    col, rough, nor, disp = g['col'], g['rough'], g['nor'], g['disp']
     y = 900
+    rock_f = None
     for key, m in (('forest', 'm_forest'), ('sed', 'm_sed'), ('rock', 'm_rock'), ('sand', 'm_sand'), ('snow', 'm_snow')):
         L = layer(key, y)
         f = mask(m, -900, y)
+        if key == 'rock':
+            rock_f = f
         col = mix(nt, 'RGBA', f, col, L['col'], x=200, y=y)
         rough = mix(nt, 'FLOAT', f, rough, L['rough'], x=200, y=y - 200)
         nor = mix(nt, 'RGBA', f, nor, L['nor'], x=200, y=y - 400)
+        disp = mix(nt, 'FLOAT', f, disp, L['disp'], x=200, y=y - 600)
         y -= 900
+
+    # Grof reliëf bovenop de texturen: rotsbrokken op steile delen, zachte golving overal.
+    k = H / 30.0
+    crag = N(nt, 'ShaderNodeTexNoise', -400, -3800)
+    crag.inputs['Scale'].default_value = 0.45
+    crag.inputs['Detail'].default_value = 10.0
+    crag.inputs['Roughness'].default_value = 0.62
+    if 'Distortion' in crag.inputs:
+        crag.inputs['Distortion'].default_value = 0.4
+    nt.links.new(tc.outputs['Object'], crag.inputs['Vector'])
+    crag_h = math_node(nt, 'MULTIPLY_ADD', crag.outputs['Fac'], 0.9 * k, -200, -3800)
+    nt.nodes[-1].inputs[2].default_value = -0.45 * k
+    if rock_f is not None:
+        crag_h = math_node(nt, 'MULTIPLY', crag_h, rock_f, 0, -3800)
+    rip = N(nt, 'ShaderNodeTexNoise', -400, -4100)
+    rip.inputs['Scale'].default_value = 1.8
+    rip.inputs['Detail'].default_value = 6.0
+    nt.links.new(tc.outputs['Object'], rip.inputs['Vector'])
+    rip_h = math_node(nt, 'MULTIPLY_ADD', rip.outputs['Fac'], 0.16 * k, -200, -4100)
+    nt.nodes[-1].inputs[2].default_value = -0.08 * k
+    # Waar gras staat blijft de grond vlak (de plukjes zijn maar ~0.1 hoog en zouden anders wegzakken of zweven);
+    # het detail daar komt uit normal maps en het gras zelf.
+    gd = N(nt, 'ShaderNodeAttribute', 0, -4300); gd.attribute_name = 'grass_d'
+    keep = math_node(nt, 'MULTIPLY_ADD', gd.outputs['Fac'], -0.92, 150, -4300)
+    nt.nodes[-1].inputs[2].default_value = 1.0
+    fine = math_node(nt, 'ADD', disp, rip_h, 200, -4050)
+    fine = math_node(nt, 'MULTIPLY', fine, keep, 300, -4050)
+    total = math_node(nt, 'ADD', fine, crag_h, 450, -3900)
+    dn = N(nt, 'ShaderNodeDisplacement', 1100, -500)
+    dn.inputs['Midlevel'].default_value = 0.0
+    dn.inputs['Scale'].default_value = 1.0
+    nt.links.new(total, dn.inputs['Height'])
+    nt.links.new(dn.outputs['Displacement'], out.inputs['Displacement'])
 
     # alpien: minder verzadigd; holtes donkerder; nat zand glanzend
     hs = N(nt, 'ShaderNodeHueSaturation', 500, 400)
@@ -285,7 +338,7 @@ def build_water(S):
     if not S['water']['enabled']:
         return
     lvl = S['water']['level']
-    size = S['size'] * 8
+    size = S['size'] * 80   # tot ver voorbij de horizon (anders zie je de rand van het water als grijs vlak)
     bpy.ops.mesh.primitive_cube_add(size=1)
     ob = bpy.context.active_object
     ob.name = 'Water'
@@ -299,8 +352,9 @@ def build_water(S):
     bsdf.inputs['Base Color'].default_value = (0.03, 0.08, 0.09, 1)
     bsdf.inputs['Roughness'].default_value = 0.03
     bsdf.inputs['IOR'].default_value = 1.333
-    # Snel (CPU-vriendelijk): spiegelend, donker water. Doorzichtig water alleen bij hoge kwaliteit.
-    if S['render'].get('samples', 128) >= 256:
+    # Test: spiegelend, donker water. Vanaf Normaal: doorzichtig water met lichtabsorptie (raytraced).
+    clear_water = S.get('quality', {}).get('level', 'high') != 'test'
+    if clear_water:
         tr = principled_input(bsdf, 'Transmission Weight', 'Transmission')
         if tr:
             tr.default_value = 1.0
@@ -308,7 +362,7 @@ def build_water(S):
     bump = N(nt, 'ShaderNodeBump', -300, -300); bump.inputs['Strength'].default_value = 0.12; bump.inputs['Distance'].default_value = 0.05
     nt.links.new(nz.outputs['Fac'], bump.inputs['Height'])
     nt.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
-    if S['render'].get('samples', 128) >= 256:
+    if clear_water:
         vol = N(nt, 'ShaderNodeVolumeAbsorption', -300, -600)
         vol.inputs['Color'].default_value = (0.25, 0.55, 0.55, 1)
         vol.inputs['Density'].default_value = 0.6
@@ -344,17 +398,118 @@ def build_world_and_sun(S):
     for attr in ('aerosol_density', 'dust_density'):
         if hasattr(sky, attr):
             setattr(sky, attr, 1.0 + S['haze'] * 4)
-    nt.links.new(sky.outputs['Color'], bg.inputs['Color'])
+    cl = S.get('clouds', {})
+    cover = float(cl.get('cover', 0.0))
+    ctype = float(cl.get('type', 0.0))       # 0 = stapelwolken, 1 = sluierwolken
+    cseed = float(cl.get('seed', 1.0))
+    sky_col = sky.outputs['Color']
+    if cover > 0.01:
+        sky_col = build_cloud_layer(nt, sky_col, cover, ctype, cseed, sun_dir)
+    nt.links.new(sky_col, bg.inputs['Color'])
     bg.inputs['Strength'].default_value = S.get('skyStrength', 0.35)
 
     light = bpy.data.lights.new('Sun', 'SUN')
     low = 1 - min(1, max(0, (elev - 2) / 28))
     light.color = (1.0, 1 - 0.35 * low, 1 - 0.6 * low)
-    light.energy = S.get('sunStrength', 4.0) * min(1, max(0.05, elev / 8))
+    # bij zware bewolking valt het directe zonlicht grotendeels weg (zacht, diffuus licht)
+    overcast = min(1, max(0, (cover - 0.55) / 0.4))
+    light.energy = S.get('sunStrength', 4.0) * min(1, max(0.05, elev / 8)) * (1 - 0.85 * overcast)
+    if cover > 0.1 and ctype < 0.7:
+        build_cloud_shadows(S, cover, cseed)
     light.angle = math.radians(0.8)
     ob = bpy.data.objects.new('Sun', light)
     ob.rotation_euler = (-sun_dir).to_track_quat('-Z', 'Y').to_euler()
     bpy.context.scene.collection.objects.link(ob)
+
+
+def cloud_mask(nt, vec, cover, ctype, seed, x=-1200, y=-600):
+    """Wolkendichtheid 0..1 uit 2D-coördinaten (vec). Stapelwolken: bol en scherp; sluierwolken: uitgerekt en zacht."""
+    mp = N(nt, 'ShaderNodeMapping', x, y)
+    mp.inputs['Scale'].default_value = (1.0, 1.0 - 0.75 * ctype, 1.0)   # sluierwolken in één richting uitgerekt
+    mp.inputs['Location'].default_value = (seed * 3.17, seed * 1.31, seed * 0.77)
+    nt.links.new(vec, mp.inputs['Vector'])
+    nz = N(nt, 'ShaderNodeTexNoise', x + 200, y)
+    nz.inputs['Scale'].default_value = 1.0
+    nz.inputs['Detail'].default_value = 9.0
+    nz.inputs['Roughness'].default_value = 0.52 + 0.18 * ctype
+    if 'Distortion' in nz.inputs:
+        nz.inputs['Distortion'].default_value = 0.3 + 0.9 * ctype
+    nt.links.new(mp.outputs['Vector'], nz.inputs['Vector'])
+    mr = N(nt, 'ShaderNodeMapRange', x + 400, y)
+    mr.clamp = True
+    lo = 0.64 - 0.36 * cover
+    mr.inputs['From Min'].default_value = lo
+    mr.inputs['From Max'].default_value = lo + 0.10 + 0.18 * ctype
+    nt.links.new(nz.outputs['Fac'], mr.inputs['Value'])
+    return mr.outputs['Result']
+
+
+def build_cloud_layer(nt, sky_col, cover, ctype, seed, sun_dir):
+    """Wolkenlaag in de wereld-shader: richting -> punt op een plat wolkendek, ruis -> wolken, belicht met de lucht."""
+    tc = N(nt, 'ShaderNodeTexCoord', -2000, -600)
+    sep = N(nt, 'ShaderNodeSeparateXYZ', -1800, -600)
+    nt.links.new(tc.outputs['Generated'], sep.inputs[0])
+    zc = math_node(nt, 'MAXIMUM', sep.outputs['Z'], 0.035, -1650, -750)
+    scale = 1.6 - 0.6 * ctype
+    u = math_node(nt, 'DIVIDE', sep.outputs['X'], zc, -1500, -550)
+    v = math_node(nt, 'DIVIDE', sep.outputs['Y'], zc, -1500, -700)
+    comb = N(nt, 'ShaderNodeCombineXYZ', -1350, -600)
+    nt.links.new(math_node(nt, 'MULTIPLY', u, scale, -1420, -550), comb.inputs['X'])
+    nt.links.new(math_node(nt, 'MULTIPLY', v, scale, -1420, -700), comb.inputs['Y'])
+    dens = cloud_mask(nt, comb.outputs['Vector'], cover, ctype, seed, -1250, -600)
+    # dichter bij de horizon vervagen (en geen wolken onder de horizon)
+    hz = N(nt, 'ShaderNodeMapRange', -1000, -850); hz.clamp = True
+    hz.inputs['From Min'].default_value = 0.0; hz.inputs['From Max'].default_value = 0.14
+    nt.links.new(sep.outputs['Z'], hz.inputs['Value'])
+    amount = math_node(nt, 'MULTIPLY', dens, hz.outputs['Result'], -800, -700)
+    amount = math_node(nt, 'MULTIPLY', amount, 0.97 - 0.35 * ctype, -650, -700)
+    # kleur: lucht ontkleurd en opgehelderd (zon-tint blijft bij zonsondergang), dikke kernen donkerder
+    hs = N(nt, 'ShaderNodeHueSaturation', -800, -300)
+    hs.inputs['Saturation'].default_value = 0.35
+    hs.inputs['Value'].default_value = 2.4 - 1.0 * min(1, max(0, (cover - 0.55) / 0.4))
+    nt.links.new(sky_col, hs.inputs['Color'])
+    shade = math_node(nt, 'MULTIPLY_ADD', dens, -0.45 * (1 - ctype), -650, -450)
+    nt.nodes[-1].inputs[2].default_value = 1.0
+    lit = mix(nt, 'RGBA', shade, (0, 0, 0, 1), hs.outputs['Color'], 'MIX', -450, -350)
+    return mix(nt, 'RGBA', amount, sky_col, lit, 'MIX', -250, -200)
+
+
+def build_cloud_shadows(S, cover, seed):
+    """Groot vlak hoog boven het land dat alleen schaduw werpt: wolkenschaduwen die over het landschap trekken."""
+    size = S['size']
+    bpy.ops.mesh.primitive_plane_add(size=1)
+    ob = bpy.context.active_object
+    ob.name = 'CloudShadows'
+    ob.scale = (size * 30, size * 30, 1)
+    ob.location = (0, 0, S['heightScale'] * 6 + 120)
+    for attr in ('visible_camera', 'visible_diffuse', 'visible_glossy', 'visible_transmission', 'visible_volume_scatter'):
+        if hasattr(ob, attr):
+            setattr(ob, attr, False)
+    ob.visible_shadow = True
+    mat = bpy.data.materials.new('TF_CloudShadows')
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.remove(nt.nodes['Principled BSDF'])
+    out = nt.nodes['Material Output']
+    tc = N(nt, 'ShaderNodeTexCoord', -1600, 0)
+    mp = N(nt, 'ShaderNodeMapping', -1450, 0)
+    mp.inputs['Scale'].default_value = (1 / 90.0, 1 / 90.0, 1)
+    nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
+    m0 = N(nt, 'ShaderNodeMapping', -1300, 0)  # objectschaal wegwerken -> wereldmaat
+    m0.inputs['Scale'].default_value = (size * 30, size * 30, 1)
+    nt.links.new(tc.outputs['Object'], m0.inputs['Vector'])
+    m1 = N(nt, 'ShaderNodeMapping', -1150, 0)
+    m1.inputs['Scale'].default_value = (1 / 90.0, 1 / 90.0, 1)
+    nt.links.new(m0.outputs['Vector'], m1.inputs['Vector'])
+    dens = cloud_mask(nt, m1.outputs['Vector'], cover, 0.0, seed + 5.0, -1000, 0)
+    tr = N(nt, 'ShaderNodeBsdfTransparent', -300, 200)
+    holdout = N(nt, 'ShaderNodeBsdfDiffuse', -300, -100)
+    holdout.inputs['Color'].default_value = (0, 0, 0, 1)
+    ms = N(nt, 'ShaderNodeMixShader', 0, 0)
+    nt.links.new(math_node(nt, 'MULTIPLY', dens, 0.8, -300, -300), ms.inputs[0])
+    nt.links.new(tr.outputs[0], ms.inputs[1]); nt.links.new(holdout.outputs[0], ms.inputs[2])
+    nt.links.new(ms.outputs[0], out.inputs['Surface'])
+    ob.data.materials.append(mat)
 
 
 def build_haze(S):
@@ -365,7 +520,7 @@ def build_haze(S):
     bpy.ops.mesh.primitive_cube_add(size=1)
     ob = bpy.context.active_object
     ob.name = 'Haze'
-    ob.scale = (size * 3, size * 3, H * 4)
+    ob.scale = (size * 80, size * 80, H * 4)   # tot aan de horizon, zodat die zacht in de nevel verdwijnt
     ob.location = (0, 0, H * 2 - 2)
     mat = bpy.data.materials.new('TF_Haze')
     mat.use_nodes = True
@@ -610,62 +765,93 @@ def build_boulder():
     return {'boulder': make_asset('boulder', [ob])}
 
 
-def build_grass_clump(tree_size):
-    """Plukje van 12 sprieten, hoogte ~1; attribuut 'h' = hoogte langs de spriet voor de kleurverloop."""
-    rnd = random.Random(77)
-    verts, faces, hs = [], [], []
-    for _ in range(12):
-        r = math.sqrt(rnd.random()) * 0.9
-        a = rnd.random() * math.tau
-        bx, by = math.cos(a) * r, math.sin(a) * r
-        yaw = rnd.random() * math.tau
-        cx, sy = math.cos(yaw), math.sin(yaw)
-        w = 0.04 + rnd.random() * 0.03
-        hh = 0.6 + rnd.random() * 0.45
-        lean = 0.15 + rnd.random() * 0.35
-        la = rnd.random() * math.tau
-        lx, ly = math.cos(la) * lean, math.sin(la) * lean
-        base = len(verts)
-        for t, wf in ((0, 1), (0.35, 0.85), (0.7, 0.55)):
-            z, off = t * hh, t * t
-            px, py = bx + lx * off, by + ly * off
-            verts += [(px - cx * w * wf, py - sy * w * wf, z), (px + cx * w * wf, py + sy * w * wf, z)]
-            hs += [t, t]
-        verts.append((bx + lx, by + ly, hh)); hs.append(1.0)
-        for s in range(2):
-            i = base + s * 2
-            faces.append((i, i + 1, i + 3, i + 2))
-        faces.append((base + 4, base + 5, base + 6))
-    me = bpy.data.meshes.new('GrassClump')
-    me.from_pydata(verts, [], faces)
-    at = me.attributes.new('h', 'FLOAT', 'POINT')
-    at.data.foreach_set('value', hs)
-    mat = bpy.data.materials.new('TF_Grass')
+# Grassoorten: (naam, sprieten, hoogte min/max, breedte, kleur onder/boven-donker, kleur onder/boven-licht, zaadpluimen)
+GRASS_KINDS = (
+    ('lush', 26, 0.45, 0.85, 0.035, (0.08, 0.20, 0.03), (0.30, 0.42, 0.10), False),
+    ('tall', 18, 0.80, 1.35, 0.028, (0.10, 0.22, 0.04), (0.38, 0.44, 0.14), True),
+    ('dry',  20, 0.40, 0.95, 0.030, (0.22, 0.24, 0.08), (0.55, 0.50, 0.26), True),
+)
+
+
+def grass_material(name, dark, light):
+    mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     nt = mat.node_tree
     bsdf = nt.nodes['Principled BSDF']
     out = nt.nodes['Material Output']
     oi = N(nt, 'ShaderNodeObjectInfo', -900, 200)
     ramp = N(nt, 'ShaderNodeValToRGB', -700, 200)
-    ramp.color_ramp.elements[0].color = (0.10, 0.20, 0.04, 1)
-    ramp.color_ramp.elements[1].color = (0.32, 0.36, 0.10, 1)
+    ramp.color_ramp.elements[0].color = (*dark, 1)
+    ramp.color_ramp.elements[1].color = (*light, 1)
     nt.links.new(oi.outputs['Random'], ramp.inputs['Fac'])
     hA = N(nt, 'ShaderNodeAttribute', -700, -100); hA.attribute_name = 'h'
-    shade = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY_ADD', hA.outputs['Fac'], 0.75, -500, -100), (0.05, 0.08, 0.02, 1), ramp.outputs['Color'], x=-300, y=100)
+    shade = mix(nt, 'RGBA', math_node(nt, 'MULTIPLY_ADD', hA.outputs['Fac'], 0.75, -500, -100), (0.03, 0.06, 0.015, 1), ramp.outputs['Color'], x=-300, y=100)
     nt.nodes[-2].inputs[2].default_value = 0.25
     nt.links.new(shade, bsdf.inputs['Base Color'])
-    bsdf.inputs['Roughness'].default_value = 0.55
+    bsdf.inputs['Roughness'].default_value = 0.5
+    spec = principled_input(bsdf, 'Specular IOR Level', 'Specular')
+    if spec:
+        spec.default_value = 0.4
     tl = N(nt, 'ShaderNodeBsdfTranslucent', 0, -300)
     nt.links.new(shade, tl.inputs['Color'])
     ms = N(nt, 'ShaderNodeMixShader', 300, 0)
-    ms.inputs[0].default_value = 0.35
+    ms.inputs[0].default_value = 0.4
     nt.links.new(bsdf.outputs[0], ms.inputs[1]); nt.links.new(tl.outputs[0], ms.inputs[2])
     nt.links.new(ms.outputs[0], out.inputs['Surface'])
-    me.materials.append(mat)
-    ob = bpy.data.objects.new('GrassClump', me)
-    bpy.context.scene.collection.objects.link(ob)
-    make_asset('grass', [ob])
-    return ob
+    return mat
+
+
+def build_grass_clump(tree_size):
+    """Drie soorten grasplukjes (hoogte ~1) in één collectie; attribuut 'h' = hoogte langs de spriet."""
+    seed_m = simple_mat('TF_GrassSeed', (0.42, 0.36, 0.2, 1), 0.7)
+    objs = []
+    for ki, (kname, blades, hmin, hmax, width, dark, light, seeds) in enumerate(GRASS_KINDS):
+        rnd = random.Random(77 + ki * 13)
+        verts, faces, hs, mats = [], [], [], []
+        for _ in range(blades):
+            r = math.sqrt(rnd.random()) * 0.9
+            a = rnd.random() * math.tau
+            bx, by = math.cos(a) * r, math.sin(a) * r
+            yaw = rnd.random() * math.tau
+            cx, sy = math.cos(yaw), math.sin(yaw)
+            w = width * (0.8 + rnd.random() * 0.6)
+            hh = hmin + rnd.random() * (hmax - hmin)
+            lean = 0.15 + rnd.random() * 0.4
+            la = rnd.random() * math.tau
+            lx, ly = math.cos(la) * lean, math.sin(la) * lean
+            base = len(verts)
+            # 5 segmenten: vloeiend gebogen sprieten
+            levels = ((0, 1), (0.25, 0.95), (0.5, 0.8), (0.72, 0.6), (0.88, 0.38))
+            for t, wf in levels:
+                z, off = t * hh, t * t
+                px, py = bx + lx * off, by + ly * off
+                verts += [(px - cx * w * wf, py - sy * w * wf, z), (px + cx * w * wf, py + sy * w * wf, z)]
+                hs += [t, t]
+            verts.append((bx + lx, by + ly, hh)); hs.append(1.0)
+            for s in range(len(levels) - 1):
+                i = base + s * 2
+                faces.append((i, i + 1, i + 3, i + 2)); mats.append(0)
+            last = base + (len(levels) - 1) * 2
+            faces.append((last, last + 1, last + 2)); mats.append(0)
+            if seeds and rnd.random() < 0.35:   # zaadpluim: smal ruitje aan de top
+                tx, ty, tz = bx + lx, by + ly, hh
+                s0 = len(verts)
+                verts += [(tx, ty, tz), (tx + cx * 0.02, ty + sy * 0.02, tz + 0.06),
+                          (tx + lx * 0.15, ty + ly * 0.15, tz + 0.16), (tx - cx * 0.02, ty - sy * 0.02, tz + 0.06)]
+                hs += [1.0, 1.0, 1.0, 1.0]
+                faces.append((s0, s0 + 1, s0 + 2, s0 + 3)); mats.append(1)
+        me = bpy.data.meshes.new(f'Grass_{kname}')
+        me.from_pydata(verts, [], faces)
+        me.polygons.foreach_set('material_index', mats)
+        me.polygons.foreach_set('use_smooth', [True] * len(faces))
+        at = me.attributes.new('h', 'FLOAT', 'POINT')
+        at.data.foreach_set('value', hs)
+        me.materials.append(grass_material(f'TF_Grass_{kname}', dark, light))
+        me.materials.append(seed_m)
+        ob = bpy.data.objects.new(f'Grass_{ki}_{kname}', me)
+        bpy.context.scene.collection.objects.link(ob)
+        objs.append(ob)
+    return make_asset('grass', objs)
 
 
 # ---------------------------------------------------------------- Geometry Nodes
@@ -807,8 +993,22 @@ def grass_scatter(terrain, clump, cam, S):
     ng.links.new(ti.outputs['Geometry'], dp.inputs['Mesh'])
     ng.links.new(sel.outputs[0], dp.inputs['Selection'])
     ng.links.new(d2.outputs[0], dp.inputs['Density'])
-    co = N(ng, 'GeometryNodeObjectInfo', 250, 400); co.transform_space = 'ORIGINAL'
-    co.inputs['Object'].default_value = clump
+    co = N(ng, 'GeometryNodeCollectionInfo', 250, 400); co.transform_space = 'ORIGINAL'
+    co.inputs['Collection'].default_value = clump
+    co.inputs['Separate Children'].default_value = True
+    co.inputs['Reset Children'].default_value = True
+    # soort kiezen: vooral fris gras, wat hoog gras, en meer droog gras hoger op de berg
+    rk = N(ng, 'FunctionNodeRandomValue', 250, -650); rk.data_type = 'FLOAT'
+    live(rk.inputs)[-1].default_value = 31
+    alp_t = N(ng, 'ShaderNodeMath', 250, -850, operation='MULTIPLY_ADD')
+    ng.links.new(named(ng, 'm_alp', 'FLOAT', 50, -850), alp_t.inputs[0])
+    alp_t.inputs[1].default_value = -0.55; alp_t.inputs[2].default_value = 0.9
+    k1 = N(ng, 'ShaderNodeMath', 450, -650, operation='GREATER_THAN')
+    ng.links.new(live(rk.outputs)[0], k1.inputs[0]); k1.inputs[1].default_value = 0.6
+    k2 = N(ng, 'ShaderNodeMath', 450, -800, operation='GREATER_THAN')
+    ng.links.new(live(rk.outputs)[0], k2.inputs[0]); ng.links.new(alp_t.outputs[0], k2.inputs[1])
+    kind = N(ng, 'ShaderNodeMath', 600, -700, operation='ADD')
+    ng.links.new(k1.outputs[0], kind.inputs[0]); ng.links.new(k2.outputs[0], kind.inputs[1])
     rz = N(ng, 'FunctionNodeRandomValue', 250, -250); rz.data_type = 'FLOAT'
     live(rz.inputs)[1].default_value = math.tau
     comb = N(ng, 'ShaderNodeCombineXYZ', 450, -250)
@@ -818,7 +1018,9 @@ def grass_scatter(terrain, clump, cam, S):
     live(rs.inputs)[-1].default_value = 7  # seed
     iop = N(ng, 'GeometryNodeInstanceOnPoints', 800, 100)
     ng.links.new(dp.outputs['Points'], iop.inputs['Points'])
-    ng.links.new(co.outputs['Geometry'], iop.inputs['Instance'])
+    ng.links.new(co.outputs['Instances'], iop.inputs['Instance'])
+    iop.inputs['Pick Instance'].default_value = True
+    ng.links.new(kind.outputs[0], iop.inputs['Instance Index'])
     to_rotation(ng, comb.outputs[0], iop.inputs['Rotation'])
     ng.links.new(live(rs.outputs)[0], iop.inputs['Scale'])
     ng.links.new(iop.outputs['Instances'], go.inputs['Geometry'])
@@ -857,7 +1059,10 @@ def setup_render(S):
                 prefs.compute_device_type = t
             except Exception:
                 continue
-            prefs.get_devices()
+            if hasattr(prefs, 'refresh_devices'):
+                prefs.refresh_devices()
+            else:
+                prefs.get_devices()
             gpus = [d for d in prefs.devices if d.type != 'CPU']
             if gpus:
                 for d in prefs.devices:
@@ -867,16 +1072,59 @@ def setup_render(S):
                 break
     except Exception as e:
         print('[TF] GPU-instelling mislukt:', e)
+    if device == 'CPU':
+        print('[TF] Geen bruikbare GPU gevonden. Werk de NVIDIA/AMD-driver bij voor (veel) snellere renders.', flush=True)
     print('[TF] render-apparaat:', device, flush=True)
-    sc.cycles.samples = int(r.get('samples', 128))
-    sc.cycles.use_adaptive_sampling = True
-    sc.cycles.use_denoising = True
-    sc.cycles.transparent_max_bounces = 64
+    cy = sc.cycles
+
+    def setc(name, value):
+        if hasattr(cy, name):
+            try:
+                setattr(cy, name, value)
+            except Exception as e:
+                print(f'[TF] {name} niet gezet: {e}', flush=True)
+
+    cy.samples = int(r.get('samples', 128))
+    cy.use_adaptive_sampling = True
+    setc('adaptive_threshold', 0.01 if Q['bounces'] >= 12 else 0.02)
+    # Path tracing: genoeg lichtkaatsingen voor zacht indirect licht onder bomen, in dalen en door water/bladeren
+    b = Q['bounces']
+    setc('max_bounces', b)
+    setc('diffuse_bounces', max(3, b // 3))
+    setc('glossy_bounces', max(3, b // 3))
+    setc('transmission_bounces', b)
+    setc('transparent_max_bounces', 64)
+    setc('volume_bounces', 1 if b >= 12 else 0)
+    setc('sample_clamp_indirect', 8.0)        # geen 'vuurvliegjes' (felle losse pixels)
+    setc('blur_glossy', 0.5)
+    setc('use_light_tree', True)              # efficiënte zon + lucht-belichting
+    setc('caustics_reflective', False)
+    setc('caustics_refractive', b >= 16)
+    # Path guiding (alleen CPU): leert waar het licht vandaan komt -> veel minder ruis in schaduwrijke delen
+    if device == 'CPU':
+        setc('use_guiding', True)
+        setc('use_surface_guiding', True)
+        setc('use_volume_guiding', True)
+    # Denoiser met albedo + normalen: scherp detail, geen ruis
+    cy.use_denoising = True
+    setc('denoiser', 'OPENIMAGEDENOISE')
+    setc('denoising_input_passes', 'RGB_ALBEDO_NORMAL')
+    setc('denoising_prefilter', 'ACCURATE')
+    setc('denoising_quality', 'HIGH')
+    setc('denoising_use_gpu', device != 'CPU')
+    # Adaptieve onderverdeling van het terrein
+    setc('dicing_rate', Q['dicing'])
+    setc('offscreen_dicing_scale', 6.0)
+    setc('max_subdivisions', 12)
+    try:
+        bpy.context.view_layer.cycles.denoising_store_passes = False
+    except Exception:
+        pass
     if hasattr(sc.cycles, 'volume_step_rate'):
         sc.cycles.volume_step_rate = 8.0
     if hasattr(sc.cycles, 'volume_max_steps'):
         sc.cycles.volume_max_steps = 64
-    sc.cycles.volume_bounces = 0
+    setc('dicing_camera', sc.camera)
     # Cycles camera culling: instanties buiten beeld (plus kleine marge) niet in de BVH
     try:
         sc.render.use_simplify = True
@@ -913,6 +1161,10 @@ def main():
     with open(os.path.join(JOB, 'scene.json'), encoding='utf-8') as f:
         S = json.load(f)
     progress('Scène opbouwen', 2)
+    q = S.get('quality', {})
+    Q.update(QUALITY.get(q.get('level', 'high'), QUALITY['high']))
+    Q.update({k: v for k, v in q.items() if k in Q})
+    print('[TF] kwaliteit:', q.get('level', 'high'), Q, flush=True)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     try:
         import addon_utils
