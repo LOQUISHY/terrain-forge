@@ -1030,6 +1030,304 @@ def grass_scatter(terrain, clump, cam, S):
     ob.modifiers.new('TF_Grass', 'NODES').node_group = ng
 
 
+# ---------------------------------------------------------------- biomen (Geo-Scatter-achtig verspreidsysteem)
+# Echte maten van de Poly Haven-modellen (meters) -> scene-eenheden. Bomen zijn ~3 eenheden (~15 m).
+UNIT = 0.2
+
+# Soorten: Poly Haven-modellen (CC0). align = met de helling mee (stenen, mos, takken); plant = bladeren doorschijnend.
+SPECIES = {
+    'dandelion':  {'assets': ['dandelion_01'], 'size': (0.7, 1.4), 'align': False, 'plant': True},
+    'weeds':      {'assets': ['weed_plant_02'], 'size': (0.6, 1.2), 'align': False, 'plant': True},
+    'sorrel':     {'assets': ['shrub_sorrel_01'], 'size': (0.8, 1.6), 'align': False, 'plant': True},
+    'periwinkle': {'assets': ['periwinkle_plant'], 'size': (0.7, 1.3), 'align': False, 'plant': True},
+    'nettle':     {'assets': ['nettle_plant'], 'size': (0.7, 1.3), 'align': False, 'plant': True},
+    'shrubs':     {'assets': ['shrub_02', 'shrub_03', 'shrub_04'], 'size': (0.6, 1.3), 'align': False, 'plant': True},
+    'saplings':   {'assets': ['pine_sapling_small'], 'size': (0.5, 1.2), 'align': False, 'plant': True},
+    'moss':       {'assets': ['moss_01'], 'size': (0.8, 1.6), 'align': True, 'plant': False},
+    'branches':   {'assets': ['dry_branches_medium_01'], 'size': (0.7, 1.3), 'align': True, 'plant': False},
+    'stumps':     {'assets': ['tree_stump_01', 'tree_stump_02'], 'size': (0.8, 1.3), 'align': False, 'plant': False},
+    'deadwood':   {'assets': ['dead_tree_trunk'], 'size': (0.7, 1.1), 'align': True, 'plant': False},
+    'mossrocks':  {'assets': ['rock_moss_set_01', 'rock_moss_set_02'], 'size': (0.7, 1.8), 'align': True, 'plant': False},
+    'stones':     {'assets': ['stone_01', 'rock_07', 'rock_09'], 'size': (0.4, 1.6), 'align': True, 'plant': False},
+    'gazania':    {'assets': ['flower_gazania'], 'size': (0.8, 1.5), 'align': False, 'plant': True},
+    'ursinia':    {'assets': ['flower_ursinia'], 'size': (0.8, 1.5), 'align': False, 'plant': True},
+    'empodium':   {'assets': ['flower_empodium'], 'size': (0.8, 1.5), 'align': False, 'plant': True},
+    'rooibos':    {'assets': ['wild_rooibos_bush'], 'size': (0.6, 1.2), 'align': False, 'plant': True},
+}
+
+# Maskers (uit de terrein-attributen): lijst van (attribuut, van, tot, omgekeerd)
+MASKS = {
+    'meadow': [('grass_d', 0.25, 0.75, False), ('m_forest', 0.05, 0.35, True)],
+    'forest': [('m_forest', 0.15, 0.5, False)],
+    'edge':   [('m_forest', 0.03, 0.18, False), ('m_forest', 0.35, 0.6, True)],
+    'rocky':  [('m_rock', 0.15, 0.55, False)],
+    'scree':  [('m_sed', 0.15, 0.6, False)],
+    'open':   [('m_forest', 0.1, 0.4, True), ('m_rock', 0.3, 0.6, True)],
+    'alpine': [('m_alp', 0.1, 0.7, False), ('m_rock', 0.4, 0.7, True)],
+}
+GLOBAL_MASK = [('m_snow', 0.1, 0.4, True), ('m_wet', 0.3, 0.8, True)]
+
+# Biomen: (soort, dichtheid per eenheid² bij masker 1, masker, (vlekschaal, vlekdrempel) of None, bereik x grasstraal)
+BIOMES = {
+    'gemengd': [
+        ('dandelion', 8.0, 'meadow', (0.9, 0.45), 1.0), ('weeds', 2.0, 'meadow', (0.6, 0.5), 1.0),
+        ('sorrel', 3.0, 'meadow', (1.3, 0.5), 1.0), ('periwinkle', 4.0, 'edge', (1.1, 0.4), 1.0),
+        ('nettle', 2.0, 'edge', (0.8, 0.5), 1.0), ('moss', 3.0, 'forest', (0.7, 0.35), 1.0),
+        ('branches', 0.8, 'forest', None, 1.5), ('shrubs', 0.12, 'edge', (0.4, 0.3), 3.0),
+        ('shrubs', 0.03, 'meadow', (0.3, 0.55), 3.0), ('saplings', 0.04, 'edge', (0.5, 0.4), 3.0),
+        ('stumps', 0.04, 'forest', None, 3.0), ('deadwood', 0.015, 'forest', None, 3.0),
+        ('mossrocks', 0.1, 'forest', (0.5, 0.45), 3.0), ('stones', 0.35, 'scree', None, 3.0),
+        ('stones', 0.12, 'rocky', None, 3.0),
+    ],
+    'naaldbos': [
+        ('moss', 6.0, 'forest', (0.7, 0.3), 1.0), ('branches', 1.5, 'forest', None, 1.5),
+        ('periwinkle', 2.0, 'edge', (1.0, 0.45), 1.0), ('weeds', 1.0, 'meadow', (0.6, 0.5), 1.0),
+        ('saplings', 0.12, 'edge', (0.5, 0.3), 3.0), ('saplings', 0.03, 'forest', (0.5, 0.5), 3.0),
+        ('stumps', 0.08, 'forest', None, 3.0), ('deadwood', 0.04, 'forest', None, 3.0),
+        ('mossrocks', 0.2, 'forest', (0.5, 0.4), 3.0), ('shrubs', 0.06, 'edge', (0.4, 0.35), 3.0),
+        ('stones', 0.3, 'scree', None, 3.0),
+    ],
+    'alpien': [
+        ('stones', 0.8, 'scree', None, 3.0), ('stones', 0.4, 'rocky', None, 3.0),
+        ('stones', 0.15, 'alpine', (0.6, 0.4), 3.0), ('moss', 2.5, 'alpine', (0.9, 0.4), 1.0),
+        ('dandelion', 3.0, 'meadow', (0.9, 0.55), 1.0), ('sorrel', 2.0, 'alpine', (1.2, 0.45), 1.0),
+        ('shrubs', 0.04, 'open', (0.4, 0.55), 3.0), ('mossrocks', 0.12, 'open', (0.4, 0.5), 3.0),
+    ],
+    'bloemenveld': [
+        ('gazania', 6.0, 'meadow', (0.8, 0.4), 1.0), ('ursinia', 6.0, 'meadow', (0.8, 0.4), 1.0),
+        ('empodium', 4.0, 'meadow', (1.2, 0.45), 1.0), ('dandelion', 3.0, 'meadow', (0.9, 0.5), 1.0),
+        ('rooibos', 0.15, 'open', (0.4, 0.4), 3.0), ('stones', 0.3, 'scree', None, 3.0),
+        ('shrubs', 0.05, 'edge', (0.4, 0.4), 3.0),
+    ],
+}
+
+
+def import_species(name):
+    """Laadt de modellen van één soort (elk mesh = variant), met de voet op de oorsprong en echte maat."""
+    from mathutils import Matrix
+    spec = SPECIES[name]
+    objs = []
+    for asset in spec['assets']:
+        try:
+            path = ph_model(asset, '1k')
+        except Exception as e:
+            print('[TF] model niet beschikbaar:', asset, e, flush=True)
+            continue
+        before = set(bpy.data.objects)
+        try:
+            bpy.ops.import_scene.gltf(filepath=path)
+        except Exception as e:
+            print('[TF] import mislukt:', asset, e, flush=True)
+            continue
+        new = [o for o in bpy.data.objects if o not in before]
+        bpy.context.view_layer.update()
+        meshes = [o for o in new if o.type == 'MESH' and len(o.data.vertices)]
+        for o in meshes:
+            o.data = o.data.copy()
+            o.data.transform(o.matrix_world)
+            o.parent = None
+            o.matrix_world.identity()
+        # delen die elkaar overlappen (steel + bloem, stam + blad) horen bij één plant; losse stenen blijven apart
+        boxes = []
+        for o in meshes:
+            co = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
+            o.data.vertices.foreach_get('co', co)
+            co = co.reshape(-1, 3)
+            boxes.append((co.min(0), co.max(0)))
+        parent = list(range(len(meshes)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        for i in range(len(meshes)):
+            for j in range(i + 1, len(meshes)):
+                (a0, a1), (b0, b1) = boxes[i], boxes[j]
+                if a0[0] <= b1[0] and b0[0] <= a1[0] and a0[1] <= b1[1] and b0[1] <= a1[1]:
+                    parent[find(i)] = find(j)
+        groups = {}
+        for i, o in enumerate(meshes):
+            groups.setdefault(find(i), []).append(o)
+        joined = []
+        for grp in groups.values():
+            if len(grp) > 1:
+                bpy.ops.object.select_all(action='DESELECT')
+                for o in grp:
+                    o.select_set(True)
+                bpy.context.view_layer.objects.active = grp[0]
+                bpy.ops.object.join()
+            joined.append(grp[0])
+        for o in joined:
+            n = len(o.data.vertices)
+            if n == 0:
+                continue
+            co = np.empty(n * 3, dtype=np.float32)
+            o.data.vertices.foreach_get('co', co)
+            co = co.reshape(-1, 3)
+            mn, mx = co.min(0), co.max(0)
+            o.data.transform(Matrix.Translation((-(mn[0] + mx[0]) / 2, -(mn[1] + mx[1]) / 2, -mn[2])))
+            if spec['plant']:
+                for slot in o.material_slots:
+                    m = slot.material
+                    if m and not m.get('tf_leaf'):
+                        leaf_translucency(m)
+                        m['tf_leaf'] = True
+            o.name = f'{name}_{len(objs):02d}'
+            objs.append(o)
+        keep = set(objs)
+        for o in new:
+            try:
+                if o not in keep and o.type != 'MESH':
+                    bpy.data.objects.remove(o)
+            except ReferenceError:
+                pass   # al opgegaan in een samengevoegd object
+    if not objs:
+        return None
+    return make_asset('sp_' + name, objs)
+
+
+def mask_field(ng, terms, x, y):
+    """Vermenigvuldigt map-range(attribuut) voor alle termen -> veld 0..1."""
+    out = None
+    for i, (attr, lo, hi, inv) in enumerate(terms):
+        mr = N(ng, 'ShaderNodeMapRange', x, y - i * 180); mr.clamp = True
+        ng.links.new(named(ng, attr, 'FLOAT', x - 200, y - i * 180), mr.inputs['Value'])
+        mr.inputs['From Min'].default_value = lo; mr.inputs['From Max'].default_value = hi
+        if inv:
+            mr.inputs['To Min'].default_value = 1.0; mr.inputs['To Max'].default_value = 0.0
+        v = mr.outputs['Result']
+        out = v if out is None else math_node(ng, 'MULTIPLY', out, v, x + 200, y - i * 180)
+    return out
+
+
+def biome_layer(idx, terrain, cam, coll, spec, density, mask_name, patch, radius, F, scale_k, seed):
+    """Eén verspreidlaag: punten op het terrein binnen beeld en straal, dichtheid = masker x vlekken x afstand."""
+    ng = gn_new(f'TF_Biome_{idx:02d}_{coll.name}')
+    go = N(ng, 'NodeGroupOutput', 1600, 0)
+    ti = N(ng, 'GeometryNodeObjectInfo', -1400, 300); ti.transform_space = 'RELATIVE'
+    ti.inputs['Object'].default_value = terrain
+    ci = N(ng, 'GeometryNodeObjectInfo', -1400, -300); ci.transform_space = 'RELATIVE'
+    ci.inputs['Object'].default_value = cam
+    pos = N(ng, 'GeometryNodeInputPosition', -1400, -500)
+    dist = N(ng, 'ShaderNodeVectorMath', -1200, -400, operation='DISTANCE')
+    ng.links.new(pos.outputs[0], dist.inputs[0]); ng.links.new(ci.outputs['Location'], dist.inputs[1])
+    # binnen de straal en in de kijkkegel (of vlakbij de camera)
+    near = math_node(ng, 'LESS_THAN', dist.outputs['Value'], radius, -1000, -300)
+    sub = N(ng, 'ShaderNodeVectorMath', -1200, -700, operation='SUBTRACT')
+    ng.links.new(pos.outputs[0], sub.inputs[0]); ng.links.new(ci.outputs['Location'], sub.inputs[1])
+    nrm = N(ng, 'ShaderNodeVectorMath', -1050, -700, operation='NORMALIZE')
+    ng.links.new(sub.outputs[0], nrm.inputs[0])
+    dot = N(ng, 'ShaderNodeVectorMath', -900, -700, operation='DOT_PRODUCT')
+    ng.links.new(nrm.outputs[0], dot.inputs[0]); dot.inputs[1].default_value = tuple(F['fwd'])
+    cone = math_node(ng, 'GREATER_THAN', dot.outputs['Value'], math.cos(min(F['half'] + math.radians(12), math.radians(89))), -750, -700)
+    close = math_node(ng, 'LESS_THAN', dist.outputs['Value'], 3.0, -750, -850)
+    sel = math_node(ng, 'MULTIPLY', near, math_node(ng, 'MAXIMUM', cone, close, -600, -750), -450, -400)
+    # dichtheid: masker x globaal masker x vlekken x afname met afstand
+    d = mask_field(ng, MASKS[mask_name] + GLOBAL_MASK, -1000, 200)
+    if patch:
+        pscale, thr = patch
+        nz = N(ng, 'ShaderNodeTexNoise', -800, 500)
+        nz.noise_dimensions = '4D'    # eerst 4D, dan bestaat de W-ingang (per laag een ander vlekkenpatroon)
+        nz.inputs['Scale'].default_value = pscale
+        nz.inputs['Detail'].default_value = 3.0
+        nz.inputs['W'].default_value = seed * 0.37
+        ng.links.new(pos.outputs[0], nz.inputs['Vector'])
+        pm = N(ng, 'ShaderNodeMapRange', -600, 500); pm.clamp = True
+        pm.inputs['From Min'].default_value = thr; pm.inputs['From Max'].default_value = thr + 0.12
+        ng.links.new(nz.outputs[0], pm.inputs['Value'])
+        d = math_node(ng, 'MULTIPLY', d, pm.outputs['Result'], -400, 300)
+    fall = N(ng, 'ShaderNodeMapRange', -600, -150); fall.clamp = True
+    ng.links.new(dist.outputs['Value'], fall.inputs['Value'])
+    fall.inputs['From Min'].default_value = radius * 0.35; fall.inputs['From Max'].default_value = radius
+    fall.inputs['To Min'].default_value = 1.0; fall.inputs['To Max'].default_value = 0.1
+    d = math_node(ng, 'MULTIPLY', d, fall.outputs['Result'], -250, 100)
+    d = math_node(ng, 'MULTIPLY', d, density, -100, 100)
+    dp = N(ng, 'GeometryNodeDistributePointsOnFaces', 100, 200)
+    dp.distribute_method = 'RANDOM'
+    ng.links.new(ti.outputs['Geometry'], dp.inputs['Mesh'])
+    ng.links.new(sel, dp.inputs['Selection'])
+    ng.links.new(d, dp.inputs['Density'])
+    dp.inputs['Seed'].default_value = seed
+    # rotatie: rechtop met willekeurige draai, of mee met de helling (stenen, mos, takken)
+    rz = N(ng, 'FunctionNodeRandomValue', 100, -200); rz.data_type = 'FLOAT'
+    live(rz.inputs)[1].default_value = math.tau
+    live(rz.inputs)[-1].default_value = seed + 1
+    comb = N(ng, 'ShaderNodeCombineXYZ', 300, -200)
+    ng.links.new(live(rz.outputs)[0], comb.inputs['Z'])
+    e2r = N(ng, 'FunctionNodeEulerToRotation', 450, -200)
+    ng.links.new(comb.outputs[0], e2r.inputs[0])
+    rot = e2r.outputs[0]
+    if spec['align']:
+        rr = N(ng, 'FunctionNodeRotateRotation', 650, -100)
+        rr.rotation_space = 'LOCAL'
+        ng.links.new(dp.outputs['Rotation'], rr.inputs['Rotation'])
+        ng.links.new(rot, rr.inputs['Rotate By'])
+        rot = rr.outputs[0]
+    rs = N(ng, 'FunctionNodeRandomValue', 650, -350); rs.data_type = 'FLOAT'
+    live(rs.inputs)[0].default_value = spec['size'][0] * scale_k
+    live(rs.inputs)[1].default_value = spec['size'][1] * scale_k
+    live(rs.inputs)[-1].default_value = seed + 2
+    # variant kiezen
+    co = N(ng, 'GeometryNodeCollectionInfo', 650, 400); co.transform_space = 'ORIGINAL'
+    co.inputs['Collection'].default_value = coll
+    co.inputs['Separate Children'].default_value = True
+    co.inputs['Reset Children'].default_value = True
+    rv = N(ng, 'FunctionNodeRandomValue', 650, 150); rv.data_type = 'INT'
+    live(rv.inputs)[0].default_value = 0
+    live(rv.inputs)[1].default_value = max(0, len(coll.objects) - 1)
+    live(rv.inputs)[-1].default_value = seed + 3
+    iop = N(ng, 'GeometryNodeInstanceOnPoints', 1000, 200)
+    ng.links.new(dp.outputs['Points'], iop.inputs['Points'])
+    ng.links.new(co.outputs['Instances'], iop.inputs['Instance'])
+    iop.inputs['Pick Instance'].default_value = True
+    ng.links.new(live(rv.outputs)[0], iop.inputs['Instance Index'])
+    ng.links.new(rot, iop.inputs['Rotation'])
+    ng.links.new(live(rs.outputs)[0], iop.inputs['Scale'])
+    # iets in de grond laten zakken zodat niets zweeft
+    sp = N(ng, 'GeometryNodeTranslateInstances', 1250, 200)
+    ng.links.new(iop.outputs['Instances'], sp.inputs['Instances'])
+    sp.inputs['Translation'].default_value = (0, 0, -0.01 * scale_k / UNIT)
+    try:
+        sp.inputs['Local Space'].default_value = False
+    except Exception:
+        pass
+    ng.links.new(sp.outputs['Instances'], go.inputs['Geometry'])
+    me = bpy.data.meshes.new(f'Biome_{idx:02d}')
+    ob = bpy.data.objects.new(f'BiomeScatter_{idx:02d}_{coll.name}', me)
+    bpy.context.scene.collection.objects.link(ob)
+    ob.modifiers.new('TF_Biome', 'NODES').node_group = ng
+    try:
+        ob.cycles.use_camera_cull = True
+    except Exception:
+        pass
+    return ob
+
+
+def build_biome(terrain, cam, S):
+    b = S.get('biome', {})
+    name = b.get('name', 'gemengd')
+    amount = float(b.get('density', 1.0))
+    if name not in BIOMES or amount <= 0.001:
+        print('[TF] geen biome-verspreiding', flush=True)
+        return
+    base_r = S.get('grass', {}).get('radius', 50.0)
+    scale_k = UNIT * S.get('treeSize', 1.0)
+    F = view_frustum(cam, S)
+    colls = {}
+    n = 0
+    for i, (sp, dens, mask, patch, rmul) in enumerate(BIOMES[name]):
+        if sp not in colls:
+            progress(f'Biome "{name}": {sp} laden', 55)
+            colls[sp] = import_species(sp)
+        if colls[sp] is None:
+            continue
+        biome_layer(i, terrain, cam, colls[sp], SPECIES[sp], dens * amount, mask, patch,
+                    base_r * rmul, F, scale_k, 101 + i * 17)
+        n += 1
+    print(f'[TF] biome "{name}": {n} lagen, {len([c for c in colls.values() if c])} soorten', flush=True)
+
+
 # ---------------------------------------------------------------- camera en render
 def build_camera(S):
     c = S['camera']
@@ -1158,7 +1456,7 @@ def setup_render(S):
 
 
 def main():
-    with open(os.path.join(JOB, 'scene.json'), encoding='utf-8') as f:
+    with open(os.path.join(JOB, 'scene.json'), encoding='utf-8-sig') as f:
         S = json.load(f)
     progress('Scène opbouwen', 2)
     q = S.get('quality', {})
@@ -1200,6 +1498,10 @@ def main():
     if missing:
         print('[TF] geen asset voor:', missing)
     grass_scatter(terrain, clump, cam, S)
+    try:
+        build_biome(terrain, cam, S)
+    except Exception:
+        print('[TF] biome-verspreiding mislukt, render gaat door zonder:\n' + traceback.format_exc(), flush=True)
 
     device = setup_render(S)
     if S['render'].get('saveBlend', True):

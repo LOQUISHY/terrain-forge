@@ -111,6 +111,16 @@
       <button data-veg="meadow" title="Veel gras en bloemen, weinig bomen">Weide</button>
     </div>
 
+    <h2>Biome (bodembedekking in Blender)</h2>
+    <div class="grid g2" data-group="biome">
+      <button data-biome="gemengd" title="Paardenbloemen, zuring, maagdenpalm, brandnetels, struiken, mos, takken, stronken, stenen">Gemengd</button>
+      <button data-biome="naaldbos" title="Dik mos, takken, jonge dennen, stronken, dood hout, bemoste rotsen">Naaldbos</button>
+      <button data-biome="alpien" title="Veel stenen en puin, mos, kleine bloemen">Alpien</button>
+      <button data-biome="bloemenveld" title="Bloeiende vlakte met gazania's, ursinia's en struikjes">Bloemenveld</button>
+      <button data-biome="geen" title="Alleen bomen, gras en de basisplanten">Geen</button>
+    </div>
+    <div class="hint">Echte plantmodellen van Poly Haven (CC0), verspreid op helling, hoogte, bos en weide. Alleen zichtbaar in de Blender-render.</div>
+
     <h2>Licht</h2>
     <div class="grid g2" data-group="time">
       <button data-time="morning">Ochtend</button>
@@ -183,6 +193,7 @@
 
     <h2>Blender-render (extra)</h2>
     <label>Gras-dichtheid in Blender (per m²) <span id="v-bgrass"></span></label><input id="bgrass" type="range" min="0" max="1500" step="25" value="600">
+    <label>Biome-dichtheid (×) <span id="v-biomeDens"></span></label><input id="biomeDens" type="range" min="0" max="3" step="0.1" value="1">
 
     <h2>Resolutie</h2>
     <label>Raster voorbeeld <span id="v-res"></span></label><input id="res" type="range" min="128" max="1024" step="64" value="256">
@@ -1118,6 +1129,7 @@ function buildSceneJSON(qKey){
     camera:{pos:camera.position.toArray(), target:controls.target.toArray(), fov:camera.fov},
     render:{width, height:Math.round(width/aspect), samples, saveBlend:true},
     quality:{level:qKey},
+    biome:{name:biome, density:biome==='geen'?0:parseFloat(document.getElementById('biomeDens').value)},
     grass:{density:parseFloat(document.getElementById('bgrass').value), radius:Math.max(Q.grass,P.lod*0.9), scale:0.12*P.treeSize},
     assets:{vegetation:species.pine.vegs[0]?.exportParts?`cache/${ASSET_FILE}`:null},
     instances:inst,
@@ -1254,6 +1266,12 @@ document.querySelectorAll('[data-veg]').forEach(b=>b.onclick=()=>{
   setVals(o); markActive('veg',b); schedule();
 });
 document.querySelectorAll('[data-time]').forEach(b=>b.onclick=()=>{ setVals(TIME[b.dataset.time]); markActive('time',b); schedule(); });
+let biome=localStorage.getItem('tf_biome')||'gemengd';
+function setBiome(k){ biome=k; try{localStorage.setItem('tf_biome',k);}catch(e){} markActive('biome',document.querySelector(`[data-biome="${k}"]`)); }
+document.querySelectorAll('[data-biome]').forEach(b=>b.onclick=()=>setBiome(b.dataset.biome));
+setBiome(biome);
+document.getElementById('biomeDens').addEventListener('input',()=>{ document.getElementById('v-biomeDens').textContent=document.getElementById('biomeDens').value; });
+document.getElementById('v-biomeDens').textContent=document.getElementById('biomeDens').value;
 const SKY={ clear:{clouds:0,cloudType:0}, cumulus:{clouds:0.42,cloudType:0}, cirrus:{clouds:0.55,cloudType:1}, overcast:{clouds:0.92,cloudType:0.35} };
 document.querySelectorAll('[data-sky]').forEach(b=>b.onclick=()=>{ setVals(SKY[b.dataset.sky]); markActive('sky',b); schedule(); });
 document.querySelectorAll('[data-vp]').forEach(b=>b.onclick=()=>{ vpMode=b.dataset.vp; try{localStorage.setItem('tf_vp',vpMode);}catch(e){}
